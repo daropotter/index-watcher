@@ -76,25 +76,46 @@ func WithWindow(n int) Option {
 // Several writers share the directory (the watcher and the indexer node), so
 // a job may appear with an id lower than one already returned; it is still
 // returned (as the next job), never skipped.
+//
+// The jobs of one Writer are returned in id order: a job is never returned
+// while an older job of the same writer may still be unseen. A Writer
+// publishes its files in id order, so this holds for jobs learnt from
+// inotify, which reports renames in order. A directory listing does not:
+// it is not a snapshot, and while files are renamed in it can return a newer
+// file and miss an older one (both ext4 and APFS list in hash order, so the
+// older name may sort behind the listing's position). Ids found by a listing
+// are therefore provisional: Next does not return a provisional job until it
+// is confirmed, by its inotify event or by a later listing, one that started
+// after the listing that found it had ended. A file that existed during the
+// whole of a listing is always returned by it, so that later listing sees
+// every file that was already in the directory when the job was found,
+// including all older jobs of its writer.
 type Queue struct {
 	dir    string
 	log    *slog.Logger
 	window int
 
-	mu        sync.Mutex
-	pending   []int64 // sorted ascending; the live part is pending[head:]
-	head      int
-	inflight  map[int64]struct{} // returned by Next/TryNext, not yet Done
-	bad       map[int64]struct{} // corrupt files that could not be moved away
-	cache     map[int64]*model.Job
-	byPath    map[string]int // path and old_path of cached jobs
-	departs   map[string]int // path and old_path of cached delete and move jobs
-	needParse []int64        // ids that entered the window and may need parsing
-	wake      chan struct{}  // closed (and replaced) whenever jobs are added
-	retry     time.Duration  // current read-error backoff of Next (0 = none)
-	done      chan struct{}  // closed by Close
-	closed    bool
-	notifier  interface{ close() error }
+	// listMu serializes directory listings, so that a listing that
+	// confirms provisional ids (see resync) started after the listings that
+	// found them ended.
+	listMu sync.Mutex
+
+	mu          sync.Mutex
+	listGen     uint64           // number of listings started
+	provisional map[int64]uint64 // pending ids found by a listing, not yet confirmed: listing number
+	pending     []int64          // sorted ascending; the live part is pending[head:]
+	head        int
+	inflight    map[int64]struct{} // returned by Next/TryNext, not yet Done
+	bad         map[int64]struct{} // corrupt files that could not be moved away
+	cache       map[int64]*model.Job
+	byPath      map[string]int // path and old_path of cached jobs
+	departs     map[string]int // path and old_path of cached delete and move jobs
+	needParse   []int64        // ids that entered the window and may need parsing
+	wake        chan struct{}  // closed (and replaced) whenever jobs are added or confirmed
+	retry       time.Duration  // current read-error backoff of Next (0 = none)
+	done        chan struct{}  // closed by Close
+	closed      bool
+	notifier    interface{ close() error }
 }
 
 // OpenQueue opens the queue directory, creating it if needed.
@@ -103,16 +124,17 @@ func OpenQueue(dir string, opts ...Option) (*Queue, error) {
 		return nil, fmt.Errorf("jobs: create %s: %w", dir, err)
 	}
 	q := &Queue{
-		dir:      dir,
-		log:      slog.Default(),
-		window:   DefaultWindow,
-		inflight: map[int64]struct{}{},
-		bad:      map[int64]struct{}{},
-		cache:    map[int64]*model.Job{},
-		byPath:   map[string]int{},
-		departs:  map[string]int{},
-		wake:     make(chan struct{}),
-		done:     make(chan struct{}),
+		dir:         dir,
+		log:         slog.Default(),
+		window:      DefaultWindow,
+		provisional: map[int64]uint64{},
+		inflight:    map[int64]struct{}{},
+		bad:         map[int64]struct{}{},
+		cache:       map[int64]*model.Job{},
+		byPath:      map[string]int{},
+		departs:     map[string]int{},
+		wake:        make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 	for _, o := range opts {
 		o(q)
@@ -173,9 +195,10 @@ func (q *Queue) Next(ctx context.Context) (*model.Job, error) {
 	}
 }
 
-// TryNext returns the next job without blocking (nil if none is known). If
-// the next job file cannot be read (see Next), TryNext returns the error;
-// the job stays pending and a later call returns it.
+// TryNext returns the next job without blocking (nil if none is known, or if
+// the next one was found by a directory listing and is not confirmed yet;
+// see Queue). If the next job file cannot be read (see Next), TryNext
+// returns the error; the job stays pending and a later call returns it.
 func (q *Queue) TryNext() (*model.Job, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -300,12 +323,38 @@ func (q *Queue) Close() error {
 	return nil
 }
 
-// resync lists the directory and adds every job file not known yet. It is
-// used at open and after the notification queue overflowed.
+// resync lists the directory and adds every job file not known yet, as
+// provisional (see Queue). It is used at open, after the notification queue
+// overflowed, and periodically where there are no notifications.
+//
+// If the listing found new jobs, the directory is listed a second time
+// right away, which confirms them. Jobs first found by that second listing
+// stay provisional until their notification arrives (they were renamed in
+// after the first listing started, so after the watch was set up) or the
+// next resync.
 func (q *Queue) resync() error {
+	q.listMu.Lock()
+	defer q.listMu.Unlock()
+	found, err := q.listLocked()
+	if err != nil || !found {
+		return err
+	}
+	_, err = q.listLocked()
+	return err
+}
+
+// listLocked lists the directory once (q.listMu held): it adds the job files
+// not known yet as provisional and confirms the ids found by earlier
+// listings. It reports whether it added any job.
+func (q *Queue) listLocked() (bool, error) {
+	q.mu.Lock()
+	q.listGen++
+	gen := q.listGen
+	q.mu.Unlock()
+
 	ents, err := os.ReadDir(q.dir)
 	if err != nil {
-		return fmt.Errorf("jobs: list %s: %w", q.dir, err)
+		return false, fmt.Errorf("jobs: list %s: %w", q.dir, err)
 	}
 	ids := make([]int64, 0, len(ents))
 	for _, e := range ents {
@@ -314,34 +363,78 @@ func (q *Queue) resync() error {
 		}
 	}
 	slices.Sort(ids)
-	q.add(ids)
-	return nil
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return false, nil
+	}
+	// Listings do not overlap (listMu), so every listing before gen has
+	// ended, and this one saw every file that existed when it started.
+	confirmed := false
+	for id, g := range q.provisional {
+		if g < gen {
+			delete(q.provisional, id)
+			confirmed = true
+		}
+	}
+	added := false
+	for _, id := range ids {
+		if q.insertLocked(id) {
+			q.provisional[id] = gen
+			added = true
+		}
+	}
+	if added || confirmed {
+		q.wakeLocked()
+	}
+	return added, nil
 }
 
-// addName adds the job file name reported by a change notification.
+// addName adds the job file name reported by a change notification. The
+// job is confirmed: notifications report the renames of a writer in order,
+// so every older job of the same writer is known already.
 func (q *Queue) addName(name string) {
 	if id, ok := idFromName(name); ok {
 		q.add([]int64{id})
 	}
 }
 
-// add inserts ids (in any order) and wakes waiters if any was new.
+// add inserts ids (in any order) as confirmed, confirms those that were
+// provisional, and wakes waiters if anything changed.
 func (q *Queue) add(ids []int64) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
 		return
 	}
-	added := false
+	changed := false
 	for _, id := range ids {
+		if _, ok := q.provisional[id]; ok {
+			delete(q.provisional, id)
+			changed = true
+		}
 		if q.insertLocked(id) {
-			added = true
+			changed = true
 		}
 	}
-	if added {
-		close(q.wake)
-		q.wake = make(chan struct{})
+	if changed {
+		q.wakeLocked()
 	}
+}
+
+// hasProvisional reports whether some pending job awaits confirmation by a
+// later listing.
+func (q *Queue) hasProvisional() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.provisional) > 0
+}
+
+// wakeLocked wakes the waiting Next calls.
+func (q *Queue) wakeLocked() {
+	close(q.wake)
+	q.wake = make(chan struct{})
 }
 
 func (q *Queue) live() []int64 { return q.pending[q.head:] }
@@ -405,7 +498,13 @@ func (q *Queue) removeLocked(id int64) {
 		return
 	}
 	q.pending = slices.Delete(q.pending, q.head+pos, q.head+pos+1)
+	delete(q.provisional, id)
 	q.evictLocked(id)
+	if pos == 0 && len(q.live()) > 0 {
+		// The head may have been a provisional job that Next was waiting
+		// for; the new head may be ready.
+		q.wakeLocked()
+	}
 	if pos < q.window {
 		if live := q.live(); len(live) >= q.window {
 			q.needParse = append(q.needParse, live[q.window-1])
@@ -491,9 +590,10 @@ func (q *Queue) ensureWindowLocked() {
 
 // nextLocked returns the job with the smallest pending id and marks it in
 // flight, skipping vanished and corrupt files. It returns nil, nil if no
-// job is pending, and nil plus the error if the next job file cannot be
-// read right now; that job then stays pending (it is never skipped, which
-// would apply later jobs before it).
+// job is pending or the smallest pending id is still provisional (an older
+// job of its writer may not have been seen yet), and nil plus the error if
+// the next job file cannot be read right now; that job then stays pending
+// (it is never skipped, which would apply later jobs before it).
 func (q *Queue) nextLocked() (*model.Job, error) {
 	for {
 		live := q.live()
@@ -502,6 +602,25 @@ func (q *Queue) nextLocked() (*model.Job, error) {
 		}
 		id := live[0]
 		j := q.cache[id]
+		if _, ok := q.provisional[id]; ok {
+			// Not returned before it is confirmed. But a file that is gone
+			// (often one a listing read just before Done removed it) is
+			// skipped now rather than waited for.
+			if j == nil {
+				var err error
+				j, err = q.loadLocked(id)
+				if errors.Is(err, errSkipped) {
+					q.removeLocked(id)
+					continue
+				}
+				if err == nil {
+					// The head is inside the look-ahead window.
+					q.cache[id] = j
+					q.indexLocked(j)
+				}
+			}
+			return nil, nil
+		}
 		if j == nil {
 			var err error
 			j, err = q.loadLocked(id)
