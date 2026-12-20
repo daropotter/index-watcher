@@ -106,8 +106,9 @@ func (a *app) report(err error) int {
 	code := ExitError
 	var ue *usageError
 	var eu *engine.UsageError
+	var re *ipc.RemoteError
 	switch {
-	case errors.As(err, &ue), errors.As(err, &eu), isCobraUsageError(err):
+	case errors.As(err, &ue), errors.As(err, &eu), errors.As(err, &re) && re.Usage, isCobraUsageError(err):
 		code = ExitUsage
 	case errors.Is(err, context.Canceled):
 		return 130
@@ -304,9 +305,12 @@ func readActiveSocket(dataDir string) (string, bool) {
 	return s, filepath.IsAbs(s)
 }
 
+// requireRoot rejects non-root callers of root-only commands. Like the
+// engine's root-only ops, this is a usage error (exit 2), without the
+// "--help" hint.
 func (a *app) requireRoot(what string) error {
 	if a.euid() != 0 {
-		return fmt.Errorf("%s requires root (try sudo)", what)
+		return &engine.UsageError{Err: fmt.Errorf("%s requires root (try sudo)", what)}
 	}
 	return nil
 }

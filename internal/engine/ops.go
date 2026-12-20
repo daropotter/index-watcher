@@ -772,9 +772,11 @@ func (r *run) hash() (Summary, error) {
 }
 
 // errNoThumbnail is returned for a missing thumbnail, a missing file and a
-// file the caller may not read alike, so the answer reveals nothing.
+// file the caller may not read alike, so the answer reveals nothing. It is
+// a plain error (exit 1), like any path the index does not know: the
+// request itself is well-formed.
 func errNoThumbnail(p string) error {
-	return usagef("no thumbnail available for %s", p)
+	return fmt.Errorf("no thumbnail available for %s", p)
 }
 
 func (r *run) thumb() (Summary, error) {

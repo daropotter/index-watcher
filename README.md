@@ -171,6 +171,11 @@ deleted files work as well). A path the index does not know, or that you
 may not see, is reported on stderr with exit code 1 instead of an empty
 result.
 
+Exit codes are the same with and without `--direct`: 0 on success, 2 when
+the invocation itself is wrong (bad flags, fields or expressions, a path
+outside the observed trees for `rescan`, a root-only command run without
+root), 1 for every other error.
+
 ```bash
 index-watcher find /srv --where "kind = file and (ext = pdf or name ~~ '*invoice*') and not user = backup"
 index-watcher find --size 1M..10M --modified 2026-01-01..2026-03-31 --sort -size --limit 20

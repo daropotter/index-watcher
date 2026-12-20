@@ -498,7 +498,7 @@ func (d *daemon) handle(ctx context.Context, req *engine.Request, c access.Creds
 	switch req.Op {
 	case OpReload:
 		if !c.IsRoot() {
-			return engine.Summary{}, errors.New("permission denied: reload requires root")
+			return engine.Summary{}, &engine.UsageError{Err: fmt.Errorf("%s: %w (requires root)", OpReload, engine.ErrPermission)}
 		}
 		if err := d.requestReload(ctx, "reload request"); err != nil {
 			return engine.Summary{}, err

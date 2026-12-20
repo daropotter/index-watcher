@@ -446,7 +446,7 @@ func TestConfigCommands(t *testing.T) {
 	if r := runCLI(t, nil, 0, "--config", p, "config", "get", "no.such"); r.code != 2 {
 		t.Errorf("unknown key: %+v", r)
 	}
-	if r := runCLI(t, nil, 1000, "--config", p, "config", "set", "hash.algorithm", "sha256"); r.code != 1 || !strings.Contains(r.stderr, "requires root") {
+	if r := runCLI(t, nil, 1000, "--config", p, "config", "set", "hash.algorithm", "sha256"); r.code != 2 || !strings.Contains(r.stderr, "requires root") {
 		t.Errorf("non-root set: %+v", r)
 	}
 	r = runCLI(t, nil, 0, "--config", p, "config", "show")
@@ -481,7 +481,7 @@ func TestTreeAddRemove(t *testing.T) {
 	if r := runCLI(t, nil, 0, "--config", p, "tree", "add", missing, "--force"); r.code != 0 {
 		t.Errorf("missing --force: %+v", r)
 	}
-	if r := runCLI(t, nil, 1000, "--config", p, "tree", "add", t.TempDir()); r.code != 1 || !strings.Contains(r.stderr, "root") {
+	if r := runCLI(t, nil, 1000, "--config", p, "tree", "add", t.TempDir()); r.code != 2 || !strings.Contains(r.stderr, "root") {
 		t.Errorf("non-root: %+v", r)
 	}
 	if r := runCLI(t, nil, 0, "--config", p, "tree", "remove", real); r.code != 0 {

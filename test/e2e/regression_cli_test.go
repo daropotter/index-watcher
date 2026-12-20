@@ -72,3 +72,45 @@ func TestCLIConfigSetIgnoreValidated(t *testing.T) {
 	// The daemon is still alive and answering.
 	e.ok(t, nil, "status")
 }
+
+// A request the engine rejects as a usage error exits with 2 whether the
+// CLI goes through the daemon or reads the database with --direct; the
+// daemon marks such errors on the wire (DESIGN §11.4). Every case here is
+// checked by the engine only (the CLI has no local check that would exit
+// with 2 before anything is sent) and its message lacks the "expression: "
+// prefix the CLI also recognizes, so only the wire marking yields 2.
+func TestCLIDaemonUsageErrorsExit2(t *testing.T) {
+	e := theEnv
+	outside := filepath.Join(e.base, "not-a-tree")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"rescan", outside}
+	_, viaDaemon, code := e.run(nil, args...)
+	_, viaDirect, codeDirect := e.run(nil, append([]string{"--direct"}, args...)...)
+	if code != 2 || codeDirect != 2 || !strings.Contains(viaDaemon, "not inside a configured tree") {
+		t.Errorf("%v: exit %d via the daemon (%q), %d with --direct (%q); want 2 for both",
+			args, code, viaDaemon, codeDirect, viaDirect)
+	}
+	// Root-only ops from a non-root user, rejected by the daemon.
+	for _, args := range [][]string{{"rescan"}, {"prune", "--before", "1d"}} {
+		if _, errOut, code := e.run(bob, args...); code != 2 || !strings.Contains(errOut, "requires root") {
+			t.Errorf("bob %v: exit %d %q", args, code, errOut)
+		}
+	}
+	// A root-only command checked by the CLI itself exits with 2 as well.
+	if _, errOut, code := e.run(bob, "tree", "add", outside); code != 2 || !strings.Contains(errOut, "requires root") {
+		t.Errorf("bob tree add: exit %d %q", code, errOut)
+	}
+	// Other daemon errors still exit with 1, including a path the index
+	// does not know (README: "reported ... with exit code 1"), both ways.
+	missing := filepath.Join(e.plain, "no-such-file.png")
+	for _, args := range [][]string{{"history", missing}, {"thumb", missing, "-o", "-"}} {
+		_, errOut, code := e.run(nil, args...)
+		_, errDirect, codeDirect := e.run(nil, append([]string{"--direct"}, args...)...)
+		if code != 1 || codeDirect != 1 {
+			t.Errorf("%v: exit %d via the daemon (%q), %d with --direct (%q); want 1 for both",
+				args, code, errOut, codeDirect, errDirect)
+		}
+	}
+}

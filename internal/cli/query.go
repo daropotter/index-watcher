@@ -544,11 +544,11 @@ func (q *queryCmd) execute(cmd *cobra.Command, req *engine.Request) error {
 		return w.Write(r)
 	})
 	var re *ipc.RemoteError
-	if errors.As(err, &re) && strings.HasPrefix(re.Message, query.ErrorPrefix) {
-		// The daemon rejected the expression (checks the local validation
-		// leaves to it, e.g. enum values): a usage error, as it would be
-		// with --direct.
-		return &usageError{err: err}
+	if errors.As(err, &re) && !re.Usage && strings.HasPrefix(re.Message, query.ErrorPrefix) {
+		// A daemon that predates the usage marking (DESIGN §11.4) rejected
+		// the expression (checks the local validation leaves to it, e.g.
+		// enum values): a usage error, as it would be with --direct.
+		re.Usage = true
 	}
 	if err != nil {
 		return err

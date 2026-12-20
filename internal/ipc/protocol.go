@@ -9,7 +9,9 @@
 //
 //	{"row": {...}}
 //	{"summary": {...}}   (last line on success)
-//	{"error": "..."}     (last line on failure)
+//	{"error": "...", "kind": "usage"}   (last line on failure; kind is
+//	                                    present only for errors caused by
+//	                                    the request itself, exit code 2)
 //
 // The server takes the caller's identity from SO_PEERCRED and its
 // supplementary groups from /proc/<pid>/status, read at accept time.
@@ -50,18 +52,28 @@ type summaryMsg struct {
 
 type errorMsg struct {
 	Error string `json:"error"`
+	// Kind classifies the error; "usage" marks an *engine.UsageError (the
+	// request itself is wrong). Older daemons never send it.
+	Kind string `json:"kind,omitempty"`
 }
+
+// KindUsage is the errorMsg kind of errors caused by the request itself.
+const KindUsage = "usage"
 
 // responseMsg is used by the client to decode any response line.
 type responseMsg struct {
 	Row     map[string]any  `json:"row"`
 	Summary *engine.Summary `json:"summary"`
 	Error   *string         `json:"error"`
+	Kind    string          `json:"kind"`
 }
 
 // RemoteError is an error reported by the daemon.
 type RemoteError struct {
 	Message string
+	// Usage is set when the daemon reported the error as caused by the
+	// request itself (an *engine.UsageError on its side).
+	Usage bool
 }
 
 func (e *RemoteError) Error() string { return e.Message }

@@ -137,6 +137,53 @@ func TestHandlerError(t *testing.T) {
 	}
 }
 
+// Usage errors of the engine are marked as such on the wire, so the CLI can
+// exit with 2 as it does with --direct; other errors are not.
+func TestHandlerUsageErrorKind(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		usage bool
+	}{
+		{&engine.UsageError{Err: errors.New("unknown field \"x\" for find")}, true},
+		{fmt.Errorf("history: %w", &engine.UsageError{Err: errors.New("history requires a path")}), true},
+		{errors.New("database is locked"), false},
+	} {
+		h := func(ctx context.Context, req *engine.Request, c access.Creds, emit func(engine.Row) error) (engine.Summary, error) {
+			return engine.Summary{}, tc.err
+		}
+		sock, _, _ := startServer(t, h, Options{})
+		_, err := Do(context.Background(), sock, &engine.Request{Op: "find"}, nil)
+		var re *RemoteError
+		if !errors.As(err, &re) || re.Message != tc.err.Error() || re.Usage != tc.usage {
+			t.Errorf("%v: err = %#v", tc.err, err)
+		}
+	}
+}
+
+// A daemon that predates the kind field sends a bare error line.
+func TestRemoteErrorWithoutKind(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "old.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		bufio.NewReader(c).ReadString('\n')
+		c.Write([]byte(`{"error": "unknown field \"x\" for find"}` + "\n"))
+	}()
+	_, err = Do(context.Background(), sock, &engine.Request{Op: "find"}, nil)
+	var re *RemoteError
+	if !errors.As(err, &re) || re.Usage || re.Message != `unknown field "x" for find` {
+		t.Fatalf("err = %#v", err)
+	}
+}
+
 func TestHandlerPanic(t *testing.T) {
 	h := func(ctx context.Context, req *engine.Request, c access.Creds, emit func(engine.Row) error) (engine.Summary, error) {
 		var m map[string]int

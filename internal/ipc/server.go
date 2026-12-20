@@ -363,7 +363,12 @@ func (s *Server) serveConn(ctx context.Context, conn *net.UnixConn) {
 	case herr != nil && ctx.Err() != nil:
 		w.write(errorMsg{Error: "the daemon is shutting down"})
 	case herr != nil:
-		w.write(errorMsg{Error: herr.Error()})
+		em := errorMsg{Error: herr.Error()}
+		var ue *engine.UsageError
+		if errors.As(herr, &ue) {
+			em.Kind = KindUsage
+		}
+		w.write(em)
 	default:
 		w.write(summaryMsg{Summary: sum})
 	}

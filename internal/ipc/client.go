@@ -117,7 +117,7 @@ func (c *Client) Do(ctx context.Context, req *engine.Request, onRow func(engine.
 		}
 		switch {
 		case msg.Error != nil:
-			return engine.Summary{}, &RemoteError{Message: *msg.Error}
+			return engine.Summary{}, &RemoteError{Message: *msg.Error, Usage: msg.Kind == KindUsage}
 		case msg.Summary != nil:
 			return *msg.Summary, nil
 		case msg.Row != nil:

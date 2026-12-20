@@ -920,7 +920,13 @@ Default fields per op:
 
 Unix stream socket. Request: one JSON object line
 `{"request": <engine.Request>}`. Response: JSON lines, each one of
-`{"row": {...}}`, `{"summary": {...}}` (last), `{"error": "..."}` (last).
+`{"row": {...}}`, `{"summary": {...}}` (last), `{"error": "...", "kind":
+"usage"}` (last). `kind` is present only when the error is an
+`engine.UsageError` (the request itself is wrong: unknown field, invalid
+expression value, a root-only op from a non-root caller, a path outside the
+trees, …); the CLI then exits with 2, as it does with `--direct`. Other
+errors exit with 1. Daemons that predate `kind` omit it; the CLI still
+recognizes their expression errors by the `expression: ` message prefix.
 `status`/`trees` return rows too. Thumbnails are returned as a row with
 `data` (base64) and `mime`.
 
