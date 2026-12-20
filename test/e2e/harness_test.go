@@ -123,7 +123,7 @@ func setup() (*env, error) {
 		return e, fmt.Errorf("create users: %w", err)
 	}
 
-	build := exec.Command("go", "build", "-o", e.bin, "github.com/daropotter/index-watcher/cmd/index-watcher")
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", e.bin, "github.com/daropotter/index-watcher/cmd/index-watcher")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		return e, fmt.Errorf("go build: %v\n%s", err, out)
