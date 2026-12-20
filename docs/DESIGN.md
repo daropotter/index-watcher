@@ -253,6 +253,10 @@ func (q *Queue) Next(ctx context.Context) (*model.Job, error)
 func (q *Queue) TryNext() (*model.Job, error)
 // Peek pending ids (already known, not yet returned) — used for coalescing look-ahead.
 func (q *Queue) PendingFor(path string) bool
+// Pending delete and move jobs (look-ahead window, queue order) whose path
+// or old_path is p or a directory above p: what may take a file away from p
+// (missed-move check, §7.2). Best-effort like PendingFor.
+func (q *Queue) PendingDepartures(p string) []*model.Job
 func (q *Queue) Done(j *model.Job) error      // removes the file
 func (q *Queue) Len() int
 func (q *Queue) Close() error
@@ -316,7 +320,9 @@ type RawEvent struct { Type model.JobType; Path, OldPath string; IsDir *bool; Ov
   add a watch and emit `rescan` for it (closes the race of files created
   before the watch exists). Rename pairing by cookie: `IN_MOVED_FROM` waits up
   to 50 ms for `IN_MOVED_TO`; unpaired from → `move` with empty new path
-  (= moved out of tree); unpaired to → `move` with empty old path (= moved in).
+  and reason `destination not seen` (moved out of the trees, or into a
+  directory not watched yet, whose rescan the indexer lets find it,
+  §7.2); unpaired to → `move` with empty old path (= moved in).
   `IN_Q_OVERFLOW` → re-walk the watches and `rescan`. `ENOSPC` on the watch
   limit → `rescan` and switch the tree to scan-only mode (interval rescans,
   15m when the configured interval is 0) with a warning.
@@ -491,18 +497,73 @@ between commit and file removal is idempotent.
    A live entry `c` with the same `(dev, inode, kind)` at another path is a
    **missed move** only if all of these hold (device numbers of
    anonymous-dev filesystems are recycled across mounts, inode numbers are
-   reused):
+   reused, and a file with hard links has one entry per name):
    * `c` is not a tree root and lies in this tree, or in another tree that
      has a recorded identity and is verified online with it;
-   * birth times are equal when both are known; rescans without birth times
-     additionally require equal size and mtime; live jobs never match files
-     with `nlink > 1`;
+   * for files (not directories), no pending job reports what became of
+     `c`'s path: the move was missed, not reported. The pending `delete`
+     and `move` jobs of the look-ahead window (§5.3) are followed in queue
+     order: a `delete` of the path (`ln a b; rm a` is a link and an
+     unlink, also when both jobs are applied after both operations), a
+     `move` of another file onto it (`ln a b; mv x a`), or a `move` of it
+     or of a directory above it out of the trees rule the match out; a
+     `move` of the path or of a directory above it to another path is
+     followed to that path (later jobs about it count). If the name is
+     followed to this path, or to the old path of the `move` job being
+     applied, this is the same move reported late (fanotify resolved this
+     job's path after a directory rename, §6.1) and the match stands; if
+     it ends anywhere else, also back at `c`'s path (`RENAME_EXCHANGE`),
+     it does not (`ln a b; mv a c`, `ln d/a b; mv d e`). When the job
+     being applied is a `move` and pending moves lead the path to its old
+     path, that is decided first: the file left through it, and pending
+     deletes of the path concern a later file there. A fanotify `delete`
+     of a directory above the path rules the match out too (fanotify
+     cannot report the children of a directory that is gone when its
+     events are read, so `ln d/f out/n; rm -rf d` may be reported as
+     "create out/n, delete d" only), unless the file was seen to arrive by
+     a rename: the job being applied is a `move` to this path, or a
+     pending `move` with an empty old path moved this path or a directory
+     above it in (`mv p/d q/d; rmdir p` read late). inotify reports every
+     child it removes, so its directory deletes do not count. A `move`
+     with an empty new path whose destination the watcher did not see (an
+     unpaired "moved from", reason `destination not seen`, §6) is no
+     evidence only for the rescan of the directory it may have gone into
+     (the rescan job's path is this path or above it) and only if the file
+     gained no link (`nlink` not above the candidate's); on inotify it is
+     otherwise how a move out of the trees is reported (`ln a b; mv a
+     /outside`). Other jobs (`create`, `modify`, `attrib`, `close_write`
+     of the path) do not count;
+   * birth times are equal when both are known; without birth times,
+     rescans and live jobs for files with `nlink > 1` additionally require
+     equal size and mtime, unless pending moves lead `c`'s path here (as
+     above);
    * `c`'s path verifiably no longer holds it on `c`'s device: another file
      of the same device is there, or the path is missing and its nearest
      existing ancestor is a directory on that device (not the empty mount
-     point of an unmounted filesystem), or the same file answers but the name
-     is not in the directory listing (old spelling on a case-insensitive
-     filesystem).
+     point of an unmounted filesystem), or the same file answers but the
+     name is not in the directory listing (old spelling on a
+     case-insensitive filesystem). For a file with `nlink > 1` another name
+     answering is another link: only a name in the same directory that
+     equals the new name but for case is checked against the listing;
+   * `c` is the only such entry, or the only one in the new path's
+     directory (a rename within the directory). Several names of one file
+     that vanished at once elsewhere are not paired by guesswork: the new
+     path becomes a new entry, and the old ones are deleted by their jobs
+     or the next rescan.
+
+   Files with several hard links need no other rule: a new link of a file
+   whose other names still exist is a new entry (they still hold it), and a
+   link renamed while its event was missed continues its own history. A
+   live file match that no pending move confirms is accepted only once its
+   job is `MissedMoveSettle` (250 ms) old, after looking at the pending
+   jobs again (a job time ahead of the clock, after the clock stepped
+   back, is not waited for): the watcher writes the jobs of the
+   operations right after it (the unlink after a link) within its
+   rename-pairing window. When the
+   queue still does not show what became of the old name (the job is
+   beyond the look-ahead window, the watcher was slower, or the events
+   were lost and a rescan finds the change), `ln a b; rm a` cannot be told
+   from `mv a b` and is recorded as a move.
 4. Content: for regular files compute the hash only if content may have
    changed (no previous version, or size/mtime/ctime/inode differ) **and**
    the queue has no later pending job for the same path (look-ahead
@@ -571,8 +632,14 @@ metadata-only. After the walk:
 
 * live DB entries under the subtree that were not seen are matched by
   `(dev, inode, kind)` against newly created paths → `move`, under the
-  missed-move rules of §7.2 step 3 (equal birth times, or equal size and
-  mtime without them; old path verifiably gone);
+  missed-move rules of §7.2 step 3: jobs queued after the rescan count (a
+  rescan applied after `ln a b; rm a` whose jobs follow it records a
+  creation and a deletion); equal birth times, or equal size and mtime
+  without them; old path verifiably gone; the only candidate, or the only
+  one in the new path's directory. Files with several links are matched like
+  any other: with the events lost, `rm h1` followed by `ln h2 h4` is a move
+  of `h1` to `h4` (indistinguishable on disk), and two links that left
+  different directories at once are not paired;
 * a live entry whose path still `lstat`s but whose name is not in its
   directory's listing is an alias on a case-insensitive filesystem (vfat,
   exfat, CIFS, ext4/f2fs casefold): it is not "seen" (`mv A a`);

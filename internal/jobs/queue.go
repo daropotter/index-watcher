@@ -88,6 +88,7 @@ type Queue struct {
 	bad       map[int64]struct{} // corrupt files that could not be moved away
 	cache     map[int64]*model.Job
 	byPath    map[string]int // path and old_path of cached jobs
+	departs   map[string]int // path and old_path of cached delete and move jobs
 	needParse []int64        // ids that entered the window and may need parsing
 	wake      chan struct{}  // closed (and replaced) whenever jobs are added
 	retry     time.Duration  // current read-error backoff of Next (0 = none)
@@ -109,6 +110,7 @@ func OpenQueue(dir string, opts ...Option) (*Queue, error) {
 		bad:      map[int64]struct{}{},
 		cache:    map[int64]*model.Job{},
 		byPath:   map[string]int{},
+		departs:  map[string]int{},
 		wake:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -198,6 +200,59 @@ func (q *Queue) PendingFor(path string) bool {
 	}
 	q.ensureWindowLocked()
 	return q.byPath[path] > 0
+}
+
+// PendingDepartures returns the known not-yet-returned delete and move
+// jobs within the look-ahead window, in queue order, whose path or old_path
+// is p or a directory above p: the jobs that may take a file away from p.
+// It is best-effort like PendingFor. The jobs are shared with the queue and
+// must not be modified.
+func (q *Queue) PendingDepartures(p string) []*model.Job {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed || p == "" {
+		return nil
+	}
+	q.ensureWindowLocked()
+	hit := false
+	for a := p; ; a = filepath.Dir(a) {
+		if q.departs[a] > 0 {
+			hit = true
+			break
+		}
+		if filepath.Dir(a) == a {
+			break
+		}
+	}
+	if !hit {
+		return nil
+	}
+	live := q.live()
+	if len(live) > q.window {
+		live = live[:q.window]
+	}
+	var out []*model.Job
+	for _, id := range live {
+		j := q.cache[id]
+		if j != nil && departing(j) && (pathAt(j.Path, p) || pathAt(j.OldPath, p)) {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
+// departing reports whether j may take a file away from its paths.
+func departing(j *model.Job) bool { return j.Type == model.JobDelete || j.Type == model.JobMove }
+
+// pathAt reports whether a (non-empty) is p or a directory above p.
+func pathAt(a, p string) bool {
+	switch {
+	case a == "":
+		return false
+	case a == p || a == "/":
+		return true
+	}
+	return len(p) > len(a) && p[len(a)] == '/' && p[:len(a)] == a
 }
 
 // Done removes the job file. A job file that is already gone is not an
@@ -369,27 +424,39 @@ func (q *Queue) evictLocked(id int64) *model.Job {
 }
 
 func (q *Queue) indexLocked(j *model.Job) {
-	if j.Path != "" {
-		q.byPath[j.Path]++
-	}
-	if j.OldPath != "" && j.OldPath != j.Path {
-		q.byPath[j.OldPath]++
+	for _, m := range q.indexes(j) {
+		if j.Path != "" {
+			m[j.Path]++
+		}
+		if j.OldPath != "" && j.OldPath != j.Path {
+			m[j.OldPath]++
+		}
 	}
 }
 
+// indexes returns the path indexes that cover j.
+func (q *Queue) indexes(j *model.Job) []map[string]int {
+	if departing(j) {
+		return []map[string]int{q.byPath, q.departs}
+	}
+	return []map[string]int{q.byPath}
+}
+
 func (q *Queue) unindexLocked(j *model.Job) {
-	dec := func(p string) {
-		if n := q.byPath[p]; n <= 1 {
-			delete(q.byPath, p)
-		} else {
-			q.byPath[p] = n - 1
+	for _, m := range q.indexes(j) {
+		dec := func(p string) {
+			if n := m[p]; n <= 1 {
+				delete(m, p)
+			} else {
+				m[p] = n - 1
+			}
 		}
-	}
-	if j.Path != "" {
-		dec(j.Path)
-	}
-	if j.OldPath != "" && j.OldPath != j.Path {
-		dec(j.OldPath)
+		if j.Path != "" {
+			dec(j.Path)
+		}
+		if j.OldPath != "" && j.OldPath != j.Path {
+			dec(j.OldPath)
+		}
 	}
 }
 

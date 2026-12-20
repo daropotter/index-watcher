@@ -383,7 +383,13 @@ func TestWindowInvariant(t *testing.T) {
 		case op < 5:
 			id := int64(r.IntN(500) + 1)
 			if !present[id] && !q.isInflight(id) {
-				writeID(t, w, id, "/p/"+strconv.FormatInt(id, 10))
+				typ := model.JobCreate
+				if id%3 == 0 {
+					typ = model.JobDelete // indexed in departs too
+				}
+				if err := w.Write(&model.Job{ID: snowflake.Format(id), Type: typ, Path: "/p/" + strconv.FormatInt(id, 10)}); err != nil {
+					t.Fatal(err)
+				}
 				present[id] = true
 			}
 			q.add([]int64{id})
@@ -419,13 +425,21 @@ func TestWindowInvariant(t *testing.T) {
 				t.Fatalf("step %d: id %d in window but not parsed", step, id)
 			}
 		}
-		paths := 0
+		paths, departs, wantDeparts := 0, 0, 0
 		for _, c := range q.byPath {
 			paths += c
 		}
-		if paths != n {
+		for _, c := range q.departs {
+			departs += c
+		}
+		for _, id := range live[:n] {
+			if departing(q.cache[id]) {
+				wantDeparts++
+			}
+		}
+		if paths != n || departs != wantDeparts {
 			q.mu.Unlock()
-			t.Fatalf("step %d: byPath total %d, want %d", step, paths, n)
+			t.Fatalf("step %d: byPath total %d, want %d; departs %d, want %d", step, paths, n, departs, wantDeparts)
 		}
 		if !slices.IsSorted(live) {
 			q.mu.Unlock()
@@ -488,5 +502,48 @@ func TestCancellationAndClose(t *testing.T) {
 func TestIndexerNode(t *testing.T) {
 	if IndexerNode(0) != 512 || IndexerNode(600) != 88 {
 		t.Error("IndexerNode")
+	}
+}
+
+func TestPendingDepartures(t *testing.T) {
+	dir := t.TempDir()
+	w := newWriter(t, dir, 0)
+	w.Write(&model.Job{ID: snowflake.Format(10), Type: model.JobModify, Path: "/t/d/a"})
+	w.Write(&model.Job{ID: snowflake.Format(15), Type: model.JobRescan, Path: "/t"})
+	w.Write(&model.Job{ID: snowflake.Format(20), Type: model.JobMove, Path: "/t/e", OldPath: "/t/d"})
+	w.Write(&model.Job{ID: snowflake.Format(30), Type: model.JobDelete, Path: "/t/d/a"})
+	w.Write(&model.Job{ID: snowflake.Format(40), Type: model.JobDelete, Path: "/t/dd"})
+	w.Write(&model.Job{ID: snowflake.Format(50), Type: model.JobMove, Path: "/t/d/a/far", OldPath: "/t/x"})
+	q := openQueue(t, dir, WithWindow(5))
+	ids := func(js []*model.Job) (out []string) {
+		for _, j := range js {
+			out = append(out, j.ID)
+		}
+		return out
+	}
+	// Ancestor (20) and exact (30) matches in queue order; the modify and
+	// the rescan of an ancestor are not departures; /t/dd is no ancestor.
+	if got, want := ids(q.PendingDepartures("/t/d/a")), []string{snowflake.Format(20), snowflake.Format(30)}; !slices.Equal(got, want) {
+		t.Errorf("PendingDepartures(/t/d/a) = %v, want %v", got, want)
+	}
+	if js := q.PendingDepartures("/t/y"); js != nil {
+		t.Errorf("PendingDepartures(/t/y) = %v", ids(js))
+	}
+	// 50 is beyond the window until a job has been returned.
+	if got := ids(q.PendingDepartures("/t/d/a/far")); len(got) != 2 {
+		t.Errorf("/t/d/a/far beyond the window: %v", got)
+	}
+	next(t, q)
+	if got, want := ids(q.PendingDepartures("/t/d/a/far")), []string{snowflake.Format(20), snowflake.Format(30), snowflake.Format(50)}; !slices.Equal(got, want) {
+		t.Errorf("after one: %v, want %v", got, want)
+	}
+	if got, want := ids(q.PendingDepartures("/t/x")), []string{snowflake.Format(50)}; !slices.Equal(got, want) {
+		t.Errorf("old path: %v, want %v", got, want)
+	}
+	for range 5 { // the rest
+		next(t, q)
+	}
+	if js := q.PendingDepartures("/t/d/a/far"); js != nil {
+		t.Errorf("after all returned: %v", ids(js))
 	}
 }

@@ -19,6 +19,13 @@ const (
 	JobTreeOnline  JobType = "tree_online"
 )
 
+// ReasonDestinationUnknown is the Reason of a move job whose new path is
+// empty because the watcher never saw where the file went: a "moved from"
+// whose "moved to" did not arrive in time. That is how inotify reports a
+// move out of the observed trees, but also a move into a directory not
+// watched yet, whose rescan may find the file (DESIGN §7.2 step 3).
+const ReasonDestinationUnknown = "destination not seen"
+
 // JobVersion is the current job file format version.
 const JobVersion = 1
 

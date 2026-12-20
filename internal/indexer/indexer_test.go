@@ -241,7 +241,7 @@ func TestMissedMoveByInode(t *testing.T) {
 	if last.typ != "move" || last.path != "b" || last.oldPath != "a" || last.detail != "missed move" {
 		t.Fatalf("event %+v", last)
 	}
-	// Hard links are never matched.
+	// A new link of a file that is still at its path is not a move.
 	e.write("h1", "h")
 	e.run(e.job(model.JobCreate, "h1"))
 	if err := os.Link(e.p("h1"), e.p("h2")); err != nil {

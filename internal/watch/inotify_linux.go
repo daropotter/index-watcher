@@ -431,22 +431,26 @@ func (b *inotifyBackend) loop() {
 		if fds[1].Revents != 0 {
 			return
 		}
-		if fds[0].Revents&unix.POLLIN != 0 {
-			for {
-				n, err := unix.Read(b.fd, buf)
-				if errors.Is(err, unix.EINTR) {
-					continue
-				}
-				if err != nil || n <= 0 {
-					if err != nil && !errors.Is(err, unix.EAGAIN) {
-						b.opts.Log.Error("inotify: read failed", "err", err)
-					}
-					break
-				}
-				b.process(buf[:n])
+		// Expire "moved from" events against the time before the read: a
+		// "moved to" queued with its "moved from" is read before the
+		// partner can expire, even if the process stalled (SIGSTOP, load)
+		// between the read and the expiry. The descriptor is non-blocking,
+		// so it is read whether or not poll reported it readable.
+		now := time.Now()
+		for {
+			n, err := unix.Read(b.fd, buf)
+			if errors.Is(err, unix.EINTR) {
+				continue
 			}
+			if err != nil || n <= 0 {
+				if err != nil && !errors.Is(err, unix.EAGAIN) {
+					b.opts.Log.Error("inotify: read failed", "err", err)
+				}
+				break
+			}
+			b.process(buf[:n])
 		}
-		for _, x := range b.mv.expire(time.Now()) {
+		for _, x := range b.mv.expire(now) {
 			if md := b.movedDirs[x.cookie]; md != nil {
 				delete(b.movedDirs, x.cookie)
 				b.dropWatches(md.wds)

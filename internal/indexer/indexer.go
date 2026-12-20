@@ -60,6 +60,10 @@ type JobQueue interface {
 	TryNext() (*model.Job, error)
 	// PendingFor reports whether a not-yet-returned job for path is known.
 	PendingFor(path string) bool
+	// PendingDepartures returns the known not-yet-returned delete and move
+	// jobs, in queue order, whose path or old path is p or a directory
+	// above p. The jobs must not be modified.
+	PendingDepartures(p string) []*model.Job
 	// Done removes a processed job.
 	Done(j *model.Job) error
 	// Len is the number of known pending jobs.
@@ -78,6 +82,9 @@ type TreeChecker func(root string, expected *model.MountIdentity, timeout time.D
 
 // StatFunc returns the metadata of path without following a final symlink.
 type StatFunc func(path string) (*model.FileMeta, error)
+
+// DefaultMissedMoveSettle is the default of Options.MissedMoveSettle.
+const DefaultMissedMoveSettle = 250 * time.Millisecond
 
 // Options customizes an Indexer. Zero values select the defaults.
 type Options struct {
@@ -111,6 +118,12 @@ type Options struct {
 	ScanBatch int
 	// Now returns the current time. Default: time.Now.
 	Now func() time.Time
+	// MissedMoveSettle is how old a live job must be before a missed move
+	// that no pending job confirms is accepted (DESIGN §7.2 step 3): the
+	// watcher writes the jobs of operations right after it (an unlink
+	// after a link) within its rename-pairing window, and they may rule
+	// the move out. Default: DefaultMissedMoveSettle; negative disables.
+	MissedMoveSettle time.Duration
 	// NoReloadRescans disables the rescan jobs Reload writes for trees
 	// whose ignore patterns changed or for newly enabled event types. Set
 	// it when a watcher in the same process is reloaded after the indexer
@@ -202,6 +215,9 @@ func NewWithOptions(cfg *config.Config, s *store.Store, log *slog.Logger, opt Op
 	}
 	if opt.ScanBatch <= 0 {
 		opt.ScanBatch = DefaultScanBatch
+	}
+	if opt.MissedMoveSettle == 0 {
+		opt.MissedMoveSettle = DefaultMissedMoveSettle
 	}
 	if opt.Now == nil {
 		opt.Now = time.Now

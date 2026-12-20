@@ -165,8 +165,14 @@ func TestMover(t *testing.T) {
 	if len(x) != 1 || x[0].cookie != "2" {
 		t.Fatalf("expired: %+v", x)
 	}
-	if got := types(m.drain()); !slices.Equal(got, []string{"move:</t/b", "move:/t/in<"}) {
-		t.Fatalf("after expiry: %v", got)
+	got := m.drain()
+	if !slices.Equal(types(got), []string{"move:</t/b", "move:/t/in<"}) {
+		t.Fatalf("after expiry: %v", types(got))
+	}
+	// The indexer must not read an expired "moved from" as a move out of
+	// the trees: its destination was not seen.
+	if got[0].Reason != model.ReasonDestinationUnknown || got[1].Reason != "" {
+		t.Fatalf("reasons %q, %q", got[0].Reason, got[1].Reason)
 	}
 }
 

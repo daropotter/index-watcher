@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/daropotter/index-watcher/internal/model"
 	"github.com/daropotter/index-watcher/internal/store"
@@ -574,28 +575,30 @@ func (x *jobCtx) create(ts *model.TreeState, m *model.FileMeta, oldPath string) 
 // t) whose path no longer holds it: the move event was missed (DESIGN §7.2
 // step 3, §7.5). (dev, inode, kind) alone does not prove it is the same
 // file: device numbers of anonymous-dev filesystems are recycled across
-// mounts and inode numbers are reused. A candidate is therefore accepted
-// only if
+// mounts, inode numbers are reused, and a file with hard links has one
+// entry per name. A candidate is therefore accepted only if
 //
 //   - it is not a tree root, and lies in t or in another tree verified
 //     online with its recorded mount identity (an unmounted tree's paths
 //     are missing because it is unmounted);
-//   - its birth time equals m's when both are known; rescans additionally
-//     require equal size and mtime when birth times are not available (an
-//     unrelated file that got a freed inode is a deletion plus a creation);
+//   - for files (not directories), no pending job reports another fate of
+//     its path (see departure): the move was missed, not reported;
+//   - its birth time equals m's when both are known; without birth times,
+//     rescans and live jobs for files with several links require equal
+//     size and mtime unless a pending move leads the path here (an
+//     unrelated file that got a freed inode is a deletion plus a
+//     creation);
 //   - its path verifiably no longer holds it on the same filesystem (see
-//     oldPathGone).
-//
-// For live jobs, files with several hard links (nlink > 1) are never
-// matched.
+//     oldPathGone);
+//   - it is the only such candidate, or the only one in m's directory (see
+//     pickMoved).
 func (x *jobCtx) missedMove(t *treeConf, m *model.FileMeta) (*model.EntryState, error) {
-	if x.live && m.Kind != model.KindDir && m.Nlink != 1 {
-		return nil, nil
-	}
 	cands, err := x.tx().LiveEntriesByInode(m.Dev, m.Inode, m.Kind)
 	if err != nil {
 		return nil, err
 	}
+	var moved []*model.EntryState
+	confirmed := map[int64]bool{} // entry id -> a pending move leads it here
 	for _, c := range cands {
 		cp := c.Meta.Path
 		if cp == m.Path || store.IsUnder(m.Path, cp) || store.IsUnder(cp, m.Path) {
@@ -605,7 +608,14 @@ func (x *jobCtx) missedMove(t *treeConf, m *model.FileMeta) (*model.EntryState, 
 		if ct == nil || cp == ct.root || ct.ignored(cp, c.Meta.Kind == model.KindDir) {
 			continue
 		}
-		if !plausibleMove(&c.Meta, m, x.live) {
+		var here bool
+		if m.Kind != model.KindDir {
+			var elsewhere bool
+			if elsewhere, here = x.departure(cp, m.Path, m.Nlink > c.Meta.Nlink); elsewhere {
+				continue
+			}
+		}
+		if !plausibleMove(&c.Meta, m, x.live, here) {
 			continue
 		}
 		if ct != t {
@@ -627,19 +637,225 @@ func (x *jobCtx) missedMove(t *treeConf, m *model.FileMeta) (*model.EntryState, 
 			return nil, err
 		}
 		if gone {
-			return c, nil
+			moved = append(moved, c)
+			confirmed[c.EntryID] = here
 		}
 	}
-	return nil, nil
+	c := pickMoved(moved, m.Path)
+	if c != nil && m.Kind != model.KindDir && !confirmed[c.EntryID] {
+		if ok, err := x.settled(c.Meta.Path, m.Path, m.Nlink > c.Meta.Nlink); err != nil || !ok {
+			return nil, err
+		}
+	}
+	return c, nil
+}
+
+// settled lets a live job age to Options.MissedMoveSettle before a missed
+// move of the file at cp to dst that no pending job confirms is accepted,
+// and then looks at the pending jobs again: the jobs of operations right
+// after this one ("ln a b; rm a" processed between the two) may not have
+// been written yet. It reports whether the move still stands.
+func (x *jobCtx) settled(cp, dst string, linked bool) (bool, error) {
+	settle := x.ix.opt.MissedMoveSettle
+	if !x.live || settle <= 0 || x.job.Time.IsZero() {
+		return true, nil
+	}
+	// A job time in the future means the clock stepped back after the job
+	// was written: its age is unknown. Waiting settle for each such job
+	// would stall a whole backlog (one write transaction per missed move),
+	// so it is not waited for.
+	age := x.ix.opt.Now().Sub(x.job.Time)
+	wait := settle - age
+	if age < 0 || wait <= 0 {
+		return true, nil
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-x.ctx.Done():
+		return false, x.ctx.Err()
+	}
+	elsewhere, _ := x.departure(cp, dst, linked)
+	return !elsewhere, nil
+}
+
+// departure follows the pending jobs (queue order) that take a file away
+// from the name cp: reports of what became of the name, whose departure
+// was then not missed.
+//
+//   - a delete of the name (unlinked: "ln a b; rm a" is a link and an
+//     unlink, not a rename), a move of another file onto it ("ln a b; mv x
+//     a"), or a move of it or of a directory above it out of the trees:
+//     elsewhere;
+//   - a move of the name or of a directory above it to another path: the
+//     name is followed there (later jobs about that path count). Reaching
+//     dst, or the old path of the move job being applied (which took it
+//     on to dst), is this very move, reported after a job that fanotify
+//     resolved past it (§6.1): here. Ending anywhere else, back at cp
+//     included (renameat2 RENAME_EXCHANGE is reported as two renames):
+//     elsewhere ("ln a b; mv a c", "ln d/a b; mv d e").
+//
+// A fanotify delete of a directory above the name is elsewhere too
+// (fanotify cannot report the children of a directory that is gone when
+// its events are read; inotify reports every child, so its directory
+// deletes do not count), unless the file was seen to arrive by a rename:
+// the job being applied is a move to dst, or a pending move with an empty
+// old path moved dst or a directory above it in. A move of the name with
+// an empty new path whose destination the watcher did not see
+// (model.ReasonDestinationUnknown) is no evidence only for a rescan job
+// whose path is dst or above it, and only if the file gained no link
+// (linked false): the rescan of a new directory it may have gone into.
+// Otherwise it is a move out of the trees: elsewhere.
+//
+// When the job being applied is a move whose old path pending
+// moves lead the name to, that decides first (followMoves): the file left
+// through it, and later deletes of the name concern a later file.
+//
+// Other jobs (create, modify, attrib, close_write of the name) say nothing
+// about where the file went. Neither is reported when no such job is
+// pending: the move was missed.
+func (x *jobCtx) departure(cp, dst string, linked bool) (elsewhere, here bool) {
+	movedIn := x.live && x.job.Type == model.JobMove && x.job.Path == dst
+	via := ""
+	if movedIn {
+		via = x.job.OldPath
+	}
+	if !movedIn {
+		// dst arrived with a directory moved in from a vanished one
+		// ("mv p/d q/d; rmdir p" read late by fanotify).
+		for _, j := range x.ix.q.PendingDepartures(dst) {
+			if j.Type == model.JobMove && j.OldPath == "" && j.Path != "" && store.IsUnder(dst, j.Path) {
+				movedIn = true
+				break
+			}
+		}
+	}
+	// An unpaired "moved from" may have gone into a new directory not
+	// watched yet: only its rescan can find the file there, and a rename
+	// adds no link ("ln a n/b; mv a /outside" does).
+	unknownOK := x.job.Type == model.JobRescan && x.job.Path != "" && store.IsUnder(dst, x.job.Path) && !linked
+	// The move job being applied precedes every pending job. If pending
+	// moves lead cp to its old path (or to dst), the file left cp through
+	// it, and pending deletes or overwrites of cp concern a later file at
+	// that name: follow the moves alone first.
+	if via != "" && x.followMoves(cp, dst, via) {
+		return false, true
+	}
+	p, after, hops := cp, "", 0 // the name, the id of the move that took it there
+	for {
+		moved := false
+		for _, j := range x.ix.q.PendingDepartures(p) {
+			if j.ID <= after {
+				continue
+			}
+			if j.Type == model.JobDelete {
+				if j.Path == p {
+					return true, false
+				}
+				// A directory above the name is removed: the file left it
+				// before (fanotify cannot report the children of a
+				// directory already gone when its events are read, so this
+				// may be all that is reported of "rm -rf"). Unless this job
+				// itself reports a rename into dst, the file was not seen
+				// to arrive here by a rename.
+				if j.Source == sourceFanotify && !movedIn {
+					return true, false
+				}
+				continue
+			}
+			if j.Type != model.JobMove || j.OldPath == j.Path {
+				continue
+			}
+			if j.OldPath != "" && store.IsUnder(p, j.OldPath) {
+				if j.Path == "" {
+					if j.Reason == model.ReasonDestinationUnknown && unknownOK {
+						continue // renamed to where the watcher did not see: no evidence
+					}
+					return true, false
+				}
+				p, after, moved = j.Path+p[len(j.OldPath):], j.ID, true
+				break
+			}
+			if j.Path == p {
+				return true, false
+			}
+		}
+		if !moved {
+			return hops > 0, false
+		}
+		if p == dst || p == via {
+			return false, true
+		}
+		if hops++; hops > maxDepartureHops {
+			return true, false // too long a chain to follow: no guess
+		}
+	}
+}
+
+// followMoves reports whether the pending moves of the name cp or of
+// directories above it, followed in queue order, lead it to dst or via.
+func (x *jobCtx) followMoves(cp, dst, via string) bool {
+	p, after := cp, ""
+	for hops := 0; hops <= maxDepartureHops; hops++ {
+		moved := false
+		for _, j := range x.ix.q.PendingDepartures(p) {
+			if j.ID <= after || j.Type != model.JobMove || j.OldPath == "" || j.Path == "" || j.OldPath == j.Path {
+				continue
+			}
+			if store.IsUnder(p, j.OldPath) {
+				p, after, moved = j.Path+p[len(j.OldPath):], j.ID, true
+				break
+			}
+		}
+		if !moved {
+			return false
+		}
+		if p == dst || p == via {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceFanotify is the Source of jobs written from fanotify events
+// (watch.BackendFanotify): its deletes of a removed directory's children
+// cannot be resolved and are not reported (DESIGN §6.1).
+const sourceFanotify = "fanotify"
+
+// maxDepartureHops bounds the pending moves followed for one name.
+const maxDepartureHops = 64
+
+// pickMoved returns the entry to continue at dst among the candidates whose
+// paths lost the file: the only one, else the only one in dst's directory
+// (a rename within the directory). Several names that vanished at once
+// cannot be told apart and are not paired by guesswork.
+func pickMoved(cands []*model.EntryState, dst string) *model.EntryState {
+	if len(cands) == 1 {
+		return cands[0]
+	}
+	var pick *model.EntryState
+	for _, c := range cands {
+		if path.Dir(c.Meta.Path) == path.Dir(dst) {
+			if pick != nil {
+				return nil
+			}
+			pick = c
+		}
+	}
+	return pick
 }
 
 // plausibleMove reports whether the live entry state c and the fresh state
-// m (same dev, inode and kind) can be the same file.
-func plausibleMove(c, m *model.FileMeta, live bool) bool {
+// m (same dev, inode and kind) can be the same file: equal birth times when
+// both are known; otherwise any candidate for live jobs of directories and
+// of files with one link, or when a pending move leads it here (here);
+// equal size and mtime else (rescans, files with several links).
+func plausibleMove(c, m *model.FileMeta, live, here bool) bool {
 	if c.BtimeNs != nil && m.BtimeNs != nil {
 		return *c.BtimeNs == *m.BtimeNs
 	}
-	if live {
+	if here || live && (m.Kind == model.KindDir || m.Nlink == 1) {
 		return true
 	}
 	return c.Size == m.Size && c.MtimeNs == m.MtimeNs
@@ -654,7 +870,10 @@ func plausibleMove(c, m *model.FileMeta, live bool) bool {
 //     point of an unmounted filesystem); or
 //   - the same file answers at the path but the name is not in the
 //     directory listing: on case-insensitive filesystems (vfat, exfat, CIFS,
-//     casefold) a lookup of the old spelling finds the renamed file.
+//     casefold) a lookup of the old spelling finds the renamed file. For a
+//     file with several links, another name answering is another link;
+//     only a name in m's directory that equals m's name but for case is
+//     looked up in the listing.
 //
 // Anything else (another filesystem there, errors) is not a proof.
 func (x *jobCtx) oldPathGone(ct *treeConf, c *model.EntryState, m *model.FileMeta) (bool, error) {
@@ -668,8 +887,9 @@ func (x *jobCtx) oldPathGone(ct *treeConf, c *model.EntryState, m *model.FileMet
 		if !sameIdentity(&c.Meta, bm) {
 			return true, nil
 		}
-		if m.Kind != model.KindDir && m.Nlink != 1 {
-			return false, nil // hard links: both names are real
+		if m.Kind != model.KindDir && m.Nlink != 1 &&
+			(path.Dir(cp) != path.Dir(m.Path) || !strings.EqualFold(path.Base(cp), path.Base(m.Path))) {
+			return false, nil // another link of the file: a real name
 		}
 		listed, err := x.listed(cp)
 		return !listed, err

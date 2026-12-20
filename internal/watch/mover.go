@@ -149,6 +149,9 @@ func (m *mover) expire(now time.Time) []expiredMove {
 	for _, s := range m.queue {
 		if s.pending && !now.Before(s.deadline) {
 			s.pending = false
+			// Where the file went is unknown (it may be inside the trees,
+			// in a directory not watched yet), not outside them.
+			s.ev.Reason = model.ReasonDestinationUnknown
 			out = append(out, expiredMove{s.cookie, s.ev})
 		}
 	}

@@ -390,10 +390,14 @@ func (b *fanotifyBackend) loop() {
 		if fds[1].Revents != 0 {
 			return
 		}
-		if fds[0].Revents&unix.POLLIN != 0 {
-			b.readAll(buf)
-		}
-		for _, x := range b.mv.expire(time.Now()) {
+		// Expire "moved from" events against the time before the read: a
+		// "moved to" queued with its "moved from" is read before the
+		// partner can expire, even if the process stalled (SIGSTOP, load)
+		// between the read and the expiry. The descriptor is non-blocking,
+		// so it is read whether or not poll reported it readable.
+		now := time.Now()
+		b.readAll(buf)
+		for _, x := range b.mv.expire(now) {
 			if x.cookie == b.lastFrom {
 				b.lastFrom = ""
 			}

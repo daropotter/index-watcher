@@ -82,6 +82,21 @@ func (q *fakeQueue) PendingFor(p string) bool {
 	return false
 }
 
+func (q *fakeQueue) PendingDepartures(p string) []*model.Job {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []*model.Job
+	for _, j := range q.pending {
+		if j.Type != model.JobDelete && j.Type != model.JobMove {
+			continue
+		}
+		if j.Path != "" && store.IsUnder(p, j.Path) || j.OldPath != "" && store.IsUnder(p, j.OldPath) {
+			out = append(out, j)
+		}
+	}
+	return out
+}
+
 func (q *fakeQueue) Done(j *model.Job) error {
 	q.mu.Lock()
 	q.done = append(q.done, j.ID)
@@ -227,6 +242,9 @@ func (e *env) newIndexer(opt Options) *Indexer {
 	opt.Writer = e.w
 	opt.CheckTree = e.mounts.check
 	opt.Unavailable = testUnavailable
+	if opt.MissedMoveSettle == 0 {
+		opt.MissedMoveSettle = -1 // jobs are pushed at once; tests that need it set it
+	}
 	// Same resolution as the production defaults: beneath the tree root,
 	// without following symlinks below it.
 	if opt.Lstat == nil {
