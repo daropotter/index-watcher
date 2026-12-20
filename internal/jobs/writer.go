@@ -37,9 +37,9 @@ type Writer struct {
 
 	// mu serializes id assignment and publication, so that the order in
 	// which job files appear in dir equals their id order for all jobs of
-	// this writer. The queue copes with out-of-order arrival anyway (several
-	// writers share the directory), but keeping one writer's jobs in order
-	// avoids needless reordering work in the reader.
+	// this writer. The queue relies on it to return one writer's jobs in id
+	// order (see Queue); jobs of different writers may still arrive out of
+	// order, since several writers share the directory.
 	mu sync.Mutex
 }
 

@@ -8,7 +8,12 @@ import (
 )
 
 // pollInterval is how often the portable fallback lists the directory.
-const pollInterval = 500 * time.Millisecond
+// While jobs found by a listing await confirmation by the next one (see
+// Queue), it lists again after confirmInterval instead.
+const (
+	pollInterval    = 500 * time.Millisecond
+	confirmInterval = 20 * time.Millisecond
+)
 
 // pollNotifier is the portable fallback: it lists the directory
 // periodically. Production deployments are Linux-only (inotify); this keeps
@@ -24,7 +29,7 @@ func startNotifier(q *Queue) (*pollNotifier, error) {
 	n.wg.Add(1)
 	go func() {
 		defer n.wg.Done()
-		t := time.NewTicker(pollInterval)
+		t := time.NewTimer(pollInterval)
 		defer t.Stop()
 		for {
 			select {
@@ -33,6 +38,11 @@ func startNotifier(q *Queue) (*pollNotifier, error) {
 			case <-t.C:
 				if err := q.resync(); err != nil {
 					q.log.Error("jobs: listing queue directory", "err", err)
+				}
+				if q.hasProvisional() {
+					t.Reset(confirmInterval)
+				} else {
+					t.Reset(pollInterval)
 				}
 			}
 		}

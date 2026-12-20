@@ -199,6 +199,81 @@ func waitLen(t *testing.T, q *Queue, n int) {
 	}
 }
 
+// TestListedJobsAwaitConfirmation checks that a job found by a directory
+// listing is not returned before a later listing (or its notification) has
+// confirmed it: a listing racing with renames can return a newer job of a
+// writer and miss an older one, which the next listing finds.
+func TestListedJobsAwaitConfirmation(t *testing.T) {
+	dir := t.TempDir()
+	w := newWriter(t, dir, 0)
+	q := openQueue(t, dir)
+	q.notifier.close() // drive the listings by hand
+	list := func() {
+		t.Helper()
+		q.listMu.Lock()
+		defer q.listMu.Unlock()
+		if _, err := q.listLocked(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tryNext := func() *model.Job {
+		t.Helper()
+		j, err := q.TryNext()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+
+	// The listing sees job 20 but missed job 10, renamed in just before.
+	writeID(t, w, 20, "/b")
+	list()
+	if j := tryNext(); j != nil {
+		t.Fatalf("provisional job returned: %+v", j)
+	}
+	writeID(t, w, 10, "/a")
+	list() // confirms 20, finds 10
+	if j := tryNext(); j != nil {
+		t.Fatalf("provisional job returned before the confirmed one behind it: %+v", j)
+	}
+	if !q.PendingFor("/a") || !q.PendingFor("/b") {
+		t.Fatal("provisional jobs are not visible to PendingFor")
+	}
+	list() // confirms 10
+	for _, want := range []string{"/a", "/b"} {
+		j := tryNext()
+		if j == nil || j.Path != want {
+			t.Fatalf("got %+v, want %s", j, want)
+		}
+		q.Done(j)
+	}
+
+	// A notification confirms at once.
+	writeID(t, w, 30, "/c")
+	list()
+	q.addName(snowflake.Format(30) + ".json")
+	if j := tryNext(); j == nil || j.Path != "/c" {
+		t.Fatalf("got %+v, want /c", j)
+	} else {
+		q.Done(j)
+	}
+
+	// A provisional job whose file is gone (a listing read it just before
+	// Done removed it) does not hold back the confirmed jobs behind it.
+	writeID(t, w, 50, "/e")
+	list()
+	list() // 50 confirmed
+	writeID(t, w, 40, "/d")
+	list()
+	os.Remove(filepath.Join(dir, snowflake.Format(40)+".json"))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	j, err := q.Next(ctx)
+	if err != nil || j.Path != "/e" {
+		t.Fatalf("got %+v, %v; want /e", j, err)
+	}
+}
+
 func TestConcurrentWritersAndConsumer(t *testing.T) {
 	dir := t.TempDir()
 	q := openQueue(t, dir, WithWindow(64))
