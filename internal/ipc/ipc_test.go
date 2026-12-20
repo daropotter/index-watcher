@@ -561,6 +561,41 @@ func TestCredsFailureRejects(t *testing.T) {
 	}
 }
 
+// A server that rejects a connection (limits, credentials) writes its error
+// line and closes without reading the request. A client that writes its
+// request only afterwards must still report that error, not the failed
+// write (broken pipe).
+func TestRejectionBeforeRequestWritten(t *testing.T) {
+	sock := filepath.Join(shortTempDir(t), "rej.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c.Write([]byte(`{"error": "server busy: too many connections"}` + "\n"))
+		c.Close()
+	}()
+	cl, err := DialContext(context.Background(), sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-closed
+	// A large request so the write fails even if the first one is buffered.
+	req := &engine.Request{Op: "find", Expr: strings.Repeat("x", 512<<10)}
+	_, err = cl.Do(context.Background(), req, nil)
+	var re *RemoteError
+	if !errors.As(err, &re) || re.Message != "server busy: too many connections" {
+		t.Fatalf("Do = %v", err)
+	}
+}
+
 func TestClientSingleUse(t *testing.T) {
 	sock, _, _ := startServer(t, okHandler, Options{})
 	c, err := Dial(sock)

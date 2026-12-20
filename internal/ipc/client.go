@@ -94,6 +94,12 @@ func (c *Client) Do(ctx context.Context, req *engine.Request, onRow func(engine.
 		return engine.Summary{}, fmt.Errorf("request too large (%d bytes)", len(b))
 	}
 	if _, err := c.conn.Write(append(b, '\n')); err != nil {
+		// The server may have rejected the connection (limits, peer
+		// credentials) and closed it before the request was written; its
+		// error line is still readable and says why.
+		if re := c.rejection(); re != nil && ctx.Err() == nil {
+			return engine.Summary{}, re
+		}
 		return fail(fmt.Errorf("send request to %s: %w", c.socket, err))
 	}
 
@@ -140,4 +146,22 @@ func Do(ctx context.Context, socket string, req *engine.Request, onRow func(engi
 		return engine.Summary{}, err
 	}
 	return c.Do(ctx, req, onRow)
+}
+
+// rejectionTimeout bounds the read of a rejection after a failed write.
+const rejectionTimeout = time.Second
+
+// rejection reads the error line a server sent when it rejected the
+// connection without reading the request. It returns nil if there is none.
+func (c *Client) rejection() *RemoteError {
+	c.conn.SetReadDeadline(time.Now().Add(rejectionTimeout))
+	line, err := readLine(bufio.NewReader(c.conn), MaxResponseLine)
+	if err != nil && len(line) == 0 {
+		return nil
+	}
+	var msg responseMsg
+	if json.Unmarshal(line, &msg) != nil || msg.Error == nil {
+		return nil
+	}
+	return &RemoteError{Message: *msg.Error, Usage: msg.Kind == KindUsage}
 }
