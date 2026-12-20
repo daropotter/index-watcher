@@ -32,12 +32,17 @@ import (
 
 // Request is a query or admin request (see docs/DESIGN.md §11.3).
 type Request struct {
-	Op        string   `json:"op"`
-	Expr      string   `json:"expr,omitempty"`
-	Path      string   `json:"path,omitempty"`
-	Recursive bool     `json:"recursive,omitempty"`
-	Deleted   string   `json:"deleted,omitempty"`
-	Versions  bool     `json:"versions,omitempty"`
+	Op        string `json:"op"`
+	Expr      string `json:"expr,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Recursive bool   `json:"recursive,omitempty"`
+	Deleted   string `json:"deleted,omitempty"`
+	Versions  bool   `json:"versions,omitempty"`
+	// AllEvents (history): also list create/modify/attrib events that
+	// changed nothing recorded (no new version). By default they are left
+	// out; deletions, moves and the entry-less tree_offline/tree_online
+	// events at the path (a tree root) are always listed.
+	AllEvents bool     `json:"all_events,omitempty"`
 	Fields    []string `json:"fields,omitempty"`
 	Sort      []string `json:"sort,omitempty"`
 	Limit     int      `json:"limit,omitempty"`

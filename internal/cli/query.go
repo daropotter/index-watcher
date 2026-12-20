@@ -640,25 +640,31 @@ func (a *app) findCmd() *cobra.Command {
 
 func (a *app) historyCmd() *cobra.Command {
 	q := a.newQueryCmd()
+	var allEvents bool
 	c := &cobra.Command{
 		Use:   "history PATH",
-		Short: "Show every recorded version and event of a file",
+		Short: "Show every recorded version of a file and the events behind it",
 		Long: `Show the history of the entry at PATH: every version (distinct state) with
 the event that produced it and what changed. The history follows the file
 across renames and moves (it is tracked by identity, not by name), so a
 file that was renamed shows its versions under the old and new names.
 
+Events that changed nothing recorded (a create, modify or attrib event that
+produced no new version, e.g. the close_write after a write) are left out;
+--all-events lists them too. Deletions and moves are always listed.
+
 --since/--until filter by event time; --event by event type.`,
 		Example: `  index-watcher history /srv/data/report.odt
   index-watcher history ./notes.txt -f +modified,uid,mode --date-format rfc3339
-  index-watcher history /srv/data/a.txt --event move -o json`,
+  index-watcher history /srv/data/a.txt --event move -o json
+  index-watcher history /srv/data/app.log --all-events --since 1h`,
 		Args: exactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			p, err := indexPath(args[0], false)
 			if err != nil {
 				return err
 			}
-			req := &engine.Request{Op: engine.OpHistory, Path: p, Deleted: "include"}
+			req := &engine.Request{Op: engine.OpHistory, Path: p, Deleted: "include", AllEvents: allEvents}
 			if err := q.buildRequest(req, qflags.Context{TimeField: "time", AllowEvents: true}); err != nil {
 				return err
 			}
@@ -666,6 +672,7 @@ file that was renamed shows its versions under the old and new names.
 		},
 	}
 	q.flt.register(c.Flags(), filterSet{events: true})
+	c.Flags().BoolVar(&allEvents, "all-events", false, "also list events that changed nothing recorded (no new version)")
 	q.out.register(c.Flags(), true)
 	return c
 }

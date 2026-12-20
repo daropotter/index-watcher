@@ -13,7 +13,7 @@ func TestDefaultFieldsAreNotContentReferences(t *testing.T) {
 	v := newEnv(t)
 
 	// history: doc.txt is visible to bob, but only its first version is
-	// readable.
+	// readable. AllEvents includes the attrib event that created no version.
 	defaults := DefaultFields(OpHistory)
 	if !slices.Contains(defaults, "time") {
 		t.Fatalf("history defaults %v lack the event time", defaults)
@@ -21,14 +21,14 @@ func TestDefaultFieldsAreNotContentReferences(t *testing.T) {
 	reordered := slices.Clone(defaults)
 	slices.Reverse(reordered)
 	for _, fields := range [][]string{nil, defaults, reordered} {
-		rows, _ := v.must(t, bob, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Fields: fields})
+		rows, _ := v.must(t, bob, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Fields: fields, AllEvents: true})
 		if got := fmt.Sprint(col(rows, "hash")); got != fmt.Sprintf("[%s <nil> <nil> <nil>]", h2) {
 			t.Errorf("fields %v: bob hashes %s", fields, got)
 		}
 	}
 	// The defaults plus a non-content field (the CLI's `-f +valid_from`)
 	// still treat the default content fields as defaults.
-	rows, _ := v.must(t, bob, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Fields: append(slices.Clone(defaults), "valid_from")})
+	rows, _ := v.must(t, bob, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Fields: append(slices.Clone(defaults), "valid_from"), AllEvents: true})
 	if got := fmt.Sprint(col(rows, "hash")); got != fmt.Sprintf("[%s <nil> <nil> <nil>]", h2) {
 		t.Errorf("defaults plus valid_from: bob hashes %s", got)
 	}

@@ -671,12 +671,19 @@ func (r *run) history() (Summary, error) {
 	// Versions with the event that produced them.
 	a1 := arm{from: "all_versions c LEFT JOIN events ev ON ev.id = c.event_id"}
 	a1.and("c.entry_id IN "+ents, entArgs...)
-	// Events that produced no version of their entry (attrib-only changes
-	// that changed nothing recorded, deletions, …) with the version valid at
+	// Events that produced no version of their entry (deletions, attrib-only
+	// changes that changed nothing recorded, …) with the version valid at
 	// that time; and entry-less events at the path (tree_offline/online).
+	// Unless AllEvents is set, create/modify/attrib events that changed
+	// nothing (version_id NULL: e.g. the close_write after a write, an
+	// atime/ctime-only change) are left out.
+	quiet := ""
+	if !r.req.AllEvents {
+		quiet = ` AND NOT (ev.version_id IS NULL AND ev.type IN ('create', 'modify', 'attrib'))`
+	}
 	a2 := arm{from: "events ev LEFT JOIN all_versions c ON c.version_id = " + versionAt}
 	a2.and(`((ev.entry_id IN `+ents+` AND (ev.version_id IS NULL OR NOT EXISTS
-		(SELECT 1 FROM versions v3 WHERE v3.id = ev.version_id AND v3.event_id = ev.id)))
+		(SELECT 1 FROM versions v3 WHERE v3.id = ev.version_id AND v3.event_id = ev.id))`+quiet+`)
 		OR (ev.entry_id IS NULL AND ev.path = ?))`, append(slicesCloneAny(entArgs), p)...)
 	order := r.orderBy("_t", "_seq", "_eid")
 	extra := []string{"coalesce(ev.time_ns, c.valid_from_ns) AS _t", "c.seq AS _seq"}

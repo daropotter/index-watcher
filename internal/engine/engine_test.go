@@ -324,7 +324,13 @@ func TestLs(t *testing.T) {
 func TestHistory(t *testing.T) {
 	v := newEnv(t)
 	for _, p := range []string{"/data/pub/doc.txt", "/data/pub/draft.txt"} {
+		// By default the attrib event that changed nothing recorded is
+		// left out.
 		rows, _ := v.must(t, root, Request{Op: OpHistory, Path: p})
+		if got := fmt.Sprint(col(rows, "event"), col(rows, "change")); got != "[create move attrib] [created name mode]" {
+			t.Errorf("%s default events/changes %s", p, got)
+		}
+		rows, _ = v.must(t, root, Request{Op: OpHistory, Path: p, AllEvents: true})
 		if got := fmt.Sprint(col(rows, "version")); got != "[1 2 3 3]" {
 			t.Errorf("%s versions %s", p, got)
 		}
@@ -339,7 +345,7 @@ func TestHistory(t *testing.T) {
 			t.Errorf("first row %#v", rows[0])
 		}
 	}
-	rows, _ := v.must(t, root, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Fields: []string{"time", "event", "old_path"}})
+	rows, _ := v.must(t, root, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Fields: []string{"time", "event", "old_path"}, AllEvents: true})
 	if got := fmt.Sprint(col(rows, "time")); got != fmt.Sprint([]any{at(1), at(2), at(3), at(4)}) {
 		t.Errorf("times %s", got)
 	}
@@ -348,7 +354,7 @@ func TestHistory(t *testing.T) {
 	}
 
 	// Bob sees the history, but content only where readable (draft.txt).
-	rows, _ = v.must(t, bob, Request{Op: OpHistory, Path: "/data/pub/doc.txt"})
+	rows, _ = v.must(t, bob, Request{Op: OpHistory, Path: "/data/pub/doc.txt", AllEvents: true})
 	if got := fmt.Sprint(col(rows, "hash")); got != fmt.Sprintf("[%s <nil> <nil> <nil>]", h2) {
 		t.Errorf("bob hashes %s", got)
 	}
@@ -366,9 +372,13 @@ func TestHistory(t *testing.T) {
 	if len(rows) != 0 {
 		t.Errorf("bob sees history of a hidden file: %v", rows)
 	}
-	rows, _ = v.must(t, root, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Expr: "event = attrib"})
+	rows, _ = v.must(t, root, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Expr: "event = attrib", AllEvents: true})
 	if len(rows) != 2 {
 		t.Errorf("filtered history: %v", rows)
+	}
+	rows, _ = v.must(t, root, Request{Op: OpHistory, Path: "/data/pub/doc.txt", Expr: "event = attrib"})
+	if len(rows) != 1 || rows[0]["change"] != "mode" {
+		t.Errorf("filtered default history: %v", rows)
 	}
 	if _, _, err := v.exec(t, root, Request{Op: OpHistory}); err == nil {
 		t.Error("history without a path accepted")

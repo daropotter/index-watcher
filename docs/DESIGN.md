@@ -785,6 +785,15 @@ Enforcement in the query engine:
   are followed one link at a time like the kernel does, each only if the
   caller can search every directory leading to that link's target.
 
+`history` leaves out, unless the request sets `all_events` (CLI
+`--all-events`), the `create`/`modify`/`attrib` events of the entry that
+changed nothing recorded (`events.version_id IS NULL`: the `close_write`
+after a write, an atime/ctime-only change, a live create/attrib job for a
+file already recorded as it is; rescans record no such events); deletions,
+moves and, when PATH is a tree root, the entry-less
+`tree_offline`/`tree_online` events at it are always listed. `changes`
+lists every event.
+
 `history` and `changes` show each event with the version of its entry valid
 at the event time; an event that predates the entry's first version (a
 rescan records the time it discovered a file, which can be later than queued
@@ -867,6 +876,7 @@ type Request struct {
     Recursive bool    // ls
     Deleted  string   // "exclude" (default) | "include" | "only"
     Versions bool     // find over all versions instead of current state
+    AllEvents bool    // history: also events that changed nothing recorded (§10)
     Fields   []string // requested output fields (for content-reference detection); empty = op default
     Sort     []string // "size", "-modified"
     Limit    int
@@ -982,7 +992,7 @@ index-watcher config show | get KEY | set KEY VALUE | path
 index-watcher tree add PATH [--backend B] [--scan-interval D] [--ignore P]... | remove PATH | list | reset-mount PATH
 index-watcher ls [PATH] [-R]
 index-watcher find [PATH] [filters]
-index-watcher history PATH
+index-watcher history PATH [--all-events]
 index-watcher changes [PATH] [--since T] [--until T] [--event E,...]
 index-watcher dupes [PATH] [--by hash,size|size|name|name,size|...] [--min-size S]
 index-watcher hash HASH | --file FILE

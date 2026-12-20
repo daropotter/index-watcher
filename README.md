@@ -7,29 +7,29 @@ rename/move) and keeps the full version history.
 
 ```console
 $ index-watcher history /srv/data/report.odt
-1  2026-12-03 17:00:27  create  created    18 KiB  7c301284961a6e40adf63f5c9de1c6ef  /srv/data/drafts/report.odt
-1  2026-12-03 17:00:27  modify  -          18 KiB  7c301284961a6e40adf63f5c9de1c6ef  /srv/data/drafts/report.odt
-1  2026-12-03 17:00:27  modify  -          18 KiB  7c301284961a6e40adf63f5c9de1c6ef  /srv/data/drafts/report.odt
-2  2026-12-03 17:00:28  modify  content    40 KiB  ee417d2d56c2d43d04082f2fcb84d0e2  /srv/data/drafts/report.odt
-2  2026-12-03 17:00:28  modify  -          40 KiB  ee417d2d56c2d43d04082f2fcb84d0e2  /srv/data/drafts/report.odt
-3  2026-12-03 17:00:29  move    name,path  40 KiB  ee417d2d56c2d43d04082f2fcb84d0e2  /srv/data/report.odt
+1  2026-12-20 14:25:17  create  created       0 B  99aa06d3014798d86001c324468d497f  /srv/data/drafts/report.odt
+2  2026-12-20 14:25:17  modify  content    18 KiB  661a51f6a9988c44bf4ac4685facb79f  /srv/data/drafts/report.odt
+3  2026-12-20 14:25:18  modify  content    40 KiB  5c1fa78ec88bbcd0578080e0e92f01e5  /srv/data/drafts/report.odt
+4  2026-12-20 14:25:19  move    name,path  40 KiB  5c1fa78ec88bbcd0578080e0e92f01e5  /srv/data/report.odt
 
 $ index-watcher dupes /srv/data
-1  40 KiB  ee417d2d56c2d43d04082f2fcb84d0e2  /srv/data/drafts/copy.odt
-1  40 KiB  ee417d2d56c2d43d04082f2fcb84d0e2  /srv/data/report.odt
+1  40 KiB  5c1fa78ec88bbcd0578080e0e92f01e5  /srv/data/drafts/copy.odt
+1  40 KiB  5c1fa78ec88bbcd0578080e0e92f01e5  /srv/data/report.odt
 
 $ index-watcher ls /srv/data -R -o tree
 /srv/data
-├── drafts  drwxr-xr-x  4.0 KiB  2026-12-03 17:00:25
-│   └── copy.odt  -rw-r--r--  40 KiB  2026-12-03 17:00:29
-└── report.odt  -rw-r--r--  40 KiB  2026-12-03 17:00:28
+├── drafts  drwxr-xr-x  4.0 KiB  2026-12-20 14:25:15
+│   └── copy.odt  -rw-r--r--  40 KiB  2026-12-20 14:25:19
+└── report.odt  -rw-r--r--  40 KiB  2026-12-20 14:25:18
 
 $ index-watcher changes --since today --event delete,move
 $ index-watcher find --where "ext in (jpg, png) and (size > 10MB or modified < 2020-01-01)"
 ```
 
-Every kernel event is listed; one that left the recorded state unchanged
-(e.g. the `close_write` after the writes it follows) shows `-` as its change.
+`history` lists the events that changed something recorded, plus deletions
+and moves; `--all-events` adds the ones that left the recorded state
+unchanged (e.g. the `close_write` after the writes), shown with `-` as
+their change.
 
 ## Features
 
@@ -150,7 +150,7 @@ never observed, even if a tree contains it.
 |---|---|
 | `ls [PATH] [-R]` | entries of a directory (or the tree roots) |
 | `find [PATH] [filters]` | search the current state, deleted entries (`--deleted`, `--only-deleted`) or all versions (`--versions`) |
-| `history PATH` | every version and event of a file, across renames |
+| `history PATH [--all-events]` | every version of a file and the events behind it, across renames |
 | `changes [PATH] --since T --until T --event E,...` | change events in a time range |
 | `dupes [PATH] --by hash,size` | duplicate groups by hash, size, name, ext, modified |
 | `hash HASH` / `hash --file FILE` | files with this content |
