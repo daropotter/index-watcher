@@ -741,16 +741,28 @@ func (rs *fanResolver) resolve(rec *fanRecord, m *fanRoot) string {
 		return ""
 	}
 	defer unix.Close(fd)
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil || st.Nlink == 0 {
-		return "" // removed directory (still cached by the kernel)
-	}
+	// Read the path first, then check that the directory still exists: a
+	// directory removed in between (rm -rf racing with this) would be
+	// reported by readlink with a " (deleted)" suffix. Removal is final, so
+	// if the directory exists after the readlink, the path read was its
+	// real one.
 	p, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
 	if err != nil || !strings.HasPrefix(p, "/") {
 		return ""
 	}
+	if testHookAfterReadlink != nil {
+		testHookAfterReadlink()
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil || st.Nlink == 0 {
+		return "" // removed directory (still cached by the kernel)
+	}
 	return p
 }
+
+// testHookAfterReadlink runs between the readlink and the existence check
+// of resolve (tests only).
+var testHookAfterReadlink func()
 
 func containsString(list []string, s string) bool {
 	for _, x := range list {
