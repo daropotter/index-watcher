@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -152,5 +153,79 @@ func TestNonUTF8PathsSurviveQueue(t *testing.T) {
 	waitLen(t, q, 1)
 	if !q.PendingFor(in.Path) {
 		t.Errorf("PendingFor(%q) misses the pending modify", in.Path)
+	}
+}
+
+// TestProvisionalHeadReadError: a provisional next job that cannot be read
+// is reported like any unreadable next job: TryNext returns the error and
+// Next retries with backoff, returning the job once it is readable and
+// confirmed.
+func TestProvisionalHeadReadError(t *testing.T) {
+	dir := t.TempDir()
+	w := newWriter(t, dir, 0)
+	q := openQueue(t, dir)
+	q.notifier.close() // drive the listings by hand
+	writeID(t, w, 10, "/a")
+	failing := failReads(t, 10, syscall.EIO)
+	listOnce(t, q) // 10 is provisional
+
+	if j, err := q.TryNext(); j != nil || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("TryNext = %+v, %v; want nil and the read error", j, err)
+	}
+	got := make(chan *model.Job, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		j, err := q.Next(ctx)
+		if err != nil {
+			t.Errorf("Next: %v", err)
+		}
+		got <- j
+	}()
+	select {
+	case j := <-got:
+		t.Fatalf("Next returned %+v while the next job was unreadable", j)
+	case <-time.After(3 * readRetryMin):
+	}
+	failing.Store(false)
+	listOnce(t, q) // confirms 10; Next notices after its backoff
+	if j := <-got; j == nil || j.Path != "/a" {
+		t.Fatalf("Next = %+v, want /a", j)
+	}
+}
+
+// TestResyncRetrying: if the listing that would confirm provisional jobs
+// fails, resyncRetrying lists again until it succeeds, so the jobs do not
+// stay provisional (on Linux nothing else would list the directory).
+func TestResyncRetrying(t *testing.T) {
+	dir := t.TempDir()
+	w := newWriter(t, dir, 0)
+	q := openQueue(t, dir)
+	q.notifier.close() // drive the listings by hand
+	writeID(t, w, 10, "/a")
+
+	var calls atomic.Int32
+	orig := readDir
+	readDir = func(name string) ([]os.DirEntry, error) {
+		// The confirming listing of resync and the first retry fail.
+		if n := calls.Add(1); n == 2 || n == 3 {
+			return nil, &os.PathError{Op: "readdirent", Path: name, Err: syscall.EIO}
+		}
+		return orig(name)
+	}
+	t.Cleanup(func() { readDir = orig })
+
+	if err := q.resync(); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("resync = %v, want the listing error", err)
+	}
+	if j, err := q.TryNext(); j != nil || err != nil {
+		t.Fatalf("TryNext = %+v, %v; want nothing before confirmation", j, err)
+	}
+	q.resyncRetrying("test listing")
+	if n := calls.Load(); n != 4 {
+		t.Errorf("%d listings, want 4", n)
+	}
+	if j, err := q.TryNext(); err != nil || j == nil || j.Path != "/a" {
+		t.Fatalf("TryNext = %+v, %v; want /a", j, err)
 	}
 }

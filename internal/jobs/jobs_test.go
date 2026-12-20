@@ -199,6 +199,16 @@ func waitLen(t *testing.T, q *Queue, n int) {
 	}
 }
 
+// listOnce lists the queue directory once, as a notifier would.
+func listOnce(t *testing.T, q *Queue) {
+	t.Helper()
+	q.listMu.Lock()
+	defer q.listMu.Unlock()
+	if _, err := q.listLocked(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestListedJobsAwaitConfirmation checks that a job found by a directory
 // listing is not returned before a later listing (or its notification) has
 // confirmed it: a listing racing with renames can return a newer job of a
@@ -208,14 +218,7 @@ func TestListedJobsAwaitConfirmation(t *testing.T) {
 	w := newWriter(t, dir, 0)
 	q := openQueue(t, dir)
 	q.notifier.close() // drive the listings by hand
-	list := func() {
-		t.Helper()
-		q.listMu.Lock()
-		defer q.listMu.Unlock()
-		if _, err := q.listLocked(); err != nil {
-			t.Fatal(err)
-		}
-	}
+	list := func() { t.Helper(); listOnce(t, q) }
 	tryNext := func() *model.Job {
 		t.Helper()
 		j, err := q.TryNext()
