@@ -26,8 +26,12 @@ const DefaultWindow = 4096
 // ErrClosed is returned by Next and TryNext after Close.
 var ErrClosed = errors.New("jobs: queue closed")
 
-// readFile reads a job file (replaced in tests to inject read errors).
-var readFile = os.ReadFile
+// readFile reads a job file and readDir lists the queue directory (replaced
+// in tests to inject errors).
+var (
+	readFile = os.ReadFile
+	readDir  = os.ReadDir
+)
 
 // errSkipped reports a job file that is no longer pending: it vanished, or
 // it was corrupt and has been moved to .bad.
@@ -343,6 +347,29 @@ func (q *Queue) resync() error {
 	return err
 }
 
+// resyncRetrying is resync for a notifier that has no other way to learn of
+// the files: it retries with backoff until a resync succeeds or the queue
+// is closed. A failed listing may have missed jobs whose notifications were
+// lost, and may leave jobs provisional that only a listing can confirm.
+func (q *Queue) resyncRetrying(what string) {
+	delay := readRetryMin
+	for {
+		err := q.resync()
+		if err == nil {
+			return
+		}
+		q.log.Error("jobs: "+what+"; retrying", "err", err, "retry_in", delay)
+		t := time.NewTimer(delay)
+		select {
+		case <-q.done:
+			t.Stop()
+			return
+		case <-t.C:
+		}
+		delay = min(2*delay, readRetryMax)
+	}
+}
+
 // listLocked lists the directory once (q.listMu held): it adds the job files
 // not known yet as provisional and confirms the ids found by earlier
 // listings. It reports whether it added any job.
@@ -352,7 +379,7 @@ func (q *Queue) listLocked() (bool, error) {
 	gen := q.listGen
 	q.mu.Unlock()
 
-	ents, err := os.ReadDir(q.dir)
+	ents, err := readDir(q.dir)
 	if err != nil {
 		return false, fmt.Errorf("jobs: list %s: %w", q.dir, err)
 	}
@@ -501,8 +528,10 @@ func (q *Queue) removeLocked(id int64) {
 	delete(q.provisional, id)
 	q.evictLocked(id)
 	if pos == 0 && len(q.live()) > 0 {
-		// The head may have been a provisional job that Next was waiting
-		// for; the new head may be ready.
+		// Defensive: a Next waiting behind the old head re-checks the new
+		// one. (Next only waits behind a provisional head it has read and
+		// cached, which is not removed here, so this is not expected to
+		// matter today.)
 		q.wakeLocked()
 	}
 	if pos < q.window {
@@ -613,11 +642,15 @@ func (q *Queue) nextLocked() (*model.Job, error) {
 					q.removeLocked(id)
 					continue
 				}
-				if err == nil {
-					// The head is inside the look-ahead window.
-					q.cache[id] = j
-					q.indexLocked(j)
+				if err != nil {
+					// Reported like the read error of a confirmed job:
+					// Next backs off and reads it again.
+					return nil, err
 				}
+				// The head is inside the look-ahead window.
+				q.cache[id] = j
+				q.indexLocked(j)
+				q.retry = 0
 			}
 			return nil, nil
 		}

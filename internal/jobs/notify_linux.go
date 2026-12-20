@@ -12,7 +12,8 @@ import (
 
 // inotifyNotifier feeds the queue from inotify events on the directory
 // (IN_MOVED_TO for renamed-in files, IN_CLOSE_WRITE for files written in
-// place). On IN_Q_OVERFLOW the directory is listed again.
+// place). On IN_Q_OVERFLOW the directory is listed again, retrying until
+// the listing succeeds.
 type inotifyNotifier struct {
 	ifd, efd int
 	wg       sync.WaitGroup
@@ -103,9 +104,7 @@ func (n *inotifyNotifier) handle(q *Queue, buf []byte) {
 		off = end
 	}
 	if overflow {
-		if err := q.resync(); err != nil {
-			q.log.Error("jobs: relisting after inotify overflow", "err", err)
-		}
+		q.resyncRetrying("relisting after inotify overflow")
 	}
 	for _, name := range names {
 		q.addName(name)

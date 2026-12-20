@@ -243,7 +243,8 @@ func (w *Writer) Write(j *model.Job) error   // assigns j.ID if empty, j.Time if
 type Queue struct{ ... }                      // reader side, used by the indexer
 func OpenQueue(dir string) (*Queue, error)
 // Next blocks until a job is available or ctx is done; returns jobs in ascending id order.
-// Implementation: initial readdir + inotify (IN_MOVED_TO|IN_CLOSE_WRITE) on dir; on IN_Q_OVERFLOW re-readdir
+// Implementation: initial readdir + inotify (IN_MOVED_TO|IN_CLOSE_WRITE) on dir; on IN_Q_OVERFLOW re-readdir,
+// retried with backoff (50 ms … 5 s) until it succeeds
 // (elsewhere: periodic readdir, development only).
 // Jobs of one Writer are never returned out of id order (see below).
 // If the next job file cannot be read (EMFILE, ENFILE, ENOMEM, EIO, …), Next
@@ -277,7 +278,8 @@ readdir that started after the one that found it had ended (a file present
 during a whole readdir is always listed, so that readdir sees every older
 job of the writer). The queue lists twice right away when a readdir found
 new jobs; the periodic fallback lists again after 20 ms while jobs await
-confirmation. A provisional job whose file is gone is skipped at once.
+confirmation. A provisional job whose file is gone is skipped at once; one
+that cannot be read is reported like any unreadable next job.
 
 Corrupt job files (undecodable JSON, unknown version or type, id not
 matching the file name, a directory with a job file name) are moved to
