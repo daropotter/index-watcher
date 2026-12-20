@@ -1,0 +1,7 @@
+/index-watcher
+/dist/
+/bin/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

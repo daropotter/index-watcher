@@ -1,0 +1,10 @@
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,errors=remount-ro
+23 22 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:5 - proc proc rw
+24 22 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:6 master:2 propagate_from:3 - sysfs sysfs rw
+30 22 8:2 / /home rw,relatime shared:7 - ext4 /dev/sda2 rw
+31 30 0:45 / /home/a rw,relatime - tmpfs tmpfs rw,size=1024k
+40 22 0:50 / /mnt/My\040Share rw,relatime - cifs //srv/My\040Share rw,vers=3.0
+41 22 0:51 / /mnt/stack rw - tmpfs first rw
+42 22 0:52 / /mnt/stack rw - tmpfs second rw
+43 22 0:53 /sub /srv/bind rw - ext4 /dev/sdb1 rw
+44 22 0:54 / /mnt/back\134slash\011tab rw - nfs4 server:/export rw
