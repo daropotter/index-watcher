@@ -150,7 +150,9 @@ func OpenQueue(dir string, opts ...Option) (*Queue, error) {
 	}
 	q.notifier = n
 	if err := q.resync(); err != nil {
-		_ = n.close()
+		// Not just n.close(): it waits for the notifier, which may be in
+		// resyncRetrying and stops only once the queue is closed.
+		_ = q.Close()
 		return nil, err
 	}
 	return q, nil
