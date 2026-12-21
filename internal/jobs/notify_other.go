@@ -9,7 +9,8 @@ import (
 
 // pollInterval is how often the portable fallback lists the directory.
 // While jobs found by a listing await confirmation by the next one (see
-// Queue), it lists again after confirmInterval instead.
+// Queue), it lists again after confirmInterval instead, unless the listing
+// failed.
 const (
 	pollInterval    = 500 * time.Millisecond
 	confirmInterval = 20 * time.Millisecond
@@ -36,14 +37,13 @@ func startNotifier(q *Queue) (*pollNotifier, error) {
 			case <-n.stop:
 				return
 			case <-t.C:
+				next := pollInterval
 				if err := q.resync(); err != nil {
 					q.log.Error("jobs: listing queue directory", "err", err)
+				} else if q.hasProvisional() {
+					next = confirmInterval
 				}
-				if q.hasProvisional() {
-					t.Reset(confirmInterval)
-				} else {
-					t.Reset(pollInterval)
-				}
+				t.Reset(next)
 			}
 		}
 	}()
