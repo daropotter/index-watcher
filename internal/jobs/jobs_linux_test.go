@@ -2,9 +2,12 @@ package jobs
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -53,5 +56,44 @@ func TestInPlaceWrite(t *testing.T) {
 	}
 	if j := next(t, q); j.Type != model.JobRescan {
 		t.Fatalf("got %+v", j)
+	}
+}
+
+// TestOpenQueueFailsDuringOverflow: OpenQueue returns its listing error even
+// if the notifier is relisting after an overflow at that moment, which it
+// keeps retrying while listings fail.
+func TestOpenQueueFailsDuringOverflow(t *testing.T) {
+	var q *Queue
+	var overflow sync.Once
+	orig := readDir
+	readDir = func(name string) ([]os.DirEntry, error) {
+		overflow.Do(func() { // in the listing of OpenQueue
+			ev := make([]byte, unix.SizeofInotifyEvent)
+			binary.NativeEndian.PutUint32(ev[0:], ^uint32(0)) // wd -1
+			binary.NativeEndian.PutUint32(ev[4:], unix.IN_Q_OVERFLOW)
+			n := q.notifier.(*inotifyNotifier)
+			n.wg.Add(1) // like the notifier's own loop
+			go func() {
+				defer n.wg.Done()
+				n.handle(q, ev)
+			}()
+		})
+		return nil, &os.PathError{Op: "readdirent", Path: name, Err: unix.EIO}
+	}
+	t.Cleanup(func() { readDir = orig })
+
+	dir := t.TempDir()
+	opened := make(chan error, 1)
+	go func() {
+		_, err := OpenQueue(dir, WithLogger(quiet), func(opening *Queue) { q = opening })
+		opened <- err
+	}()
+	select {
+	case err := <-opened:
+		if !errors.Is(err, unix.EIO) {
+			t.Fatalf("OpenQueue = %v, want the listing error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OpenQueue hangs")
 	}
 }
