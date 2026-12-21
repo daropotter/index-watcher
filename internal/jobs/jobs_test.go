@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -274,6 +275,83 @@ func TestListedJobsAwaitConfirmation(t *testing.T) {
 	j, err := q.Next(ctx)
 	if err != nil || j.Path != "/e" {
 		t.Fatalf("got %+v, %v; want /e", j, err)
+	}
+}
+
+// TestConfirmationWakesNext: a Next waiting for a provisional head returns
+// once the head is confirmed, by its notification or by a later listing.
+func TestConfirmationWakesNext(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		confirm func(*testing.T, *Queue)
+	}{
+		{"notification", func(_ *testing.T, q *Queue) { q.addName(snowflake.Format(10) + fileSuffix) }},
+		{"listing", listOnce},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			w := newWriter(t, dir, 0)
+			q := openQueue(t, dir)
+			q.notifier.close() // drive the queue by hand
+			writeID(t, w, 10, "/a")
+			listOnce(t, q)
+
+			got := make(chan *model.Job, 1)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				j, _ := q.Next(ctx)
+				got <- j
+			}()
+			select {
+			case j := <-got:
+				t.Fatalf("Next returned %+v before the job was confirmed", j)
+			case <-time.After(50 * time.Millisecond):
+			}
+			tc.confirm(t, q)
+			if j := <-got; j == nil || j.Path != "/a" {
+				t.Fatalf("Next = %+v, want /a", j)
+			}
+		})
+	}
+}
+
+// TestListingsDoNotOverlap: a listing may confirm the ids found by earlier
+// listings only because those had ended before it started.
+func TestListingsDoNotOverlap(t *testing.T) {
+	q := openQueue(t, t.TempDir())
+	q.notifier.close() // drive the listings by hand
+	var active, overlaps atomic.Int32
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	orig := readDir
+	readDir = func(name string) ([]os.DirEntry, error) {
+		if active.Add(1) > 1 {
+			overlaps.Add(1)
+		}
+		defer active.Add(-1)
+		entered <- struct{}{}
+		<-release
+		return orig(name)
+	}
+	t.Cleanup(func() { readDir = orig })
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := q.resync(); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	<-entered
+	time.Sleep(50 * time.Millisecond) // let the other resync reach its listing
+	close(release)
+	wg.Wait()
+	if overlaps.Load() > 0 {
+		t.Error("two listings ran at once")
 	}
 }
 

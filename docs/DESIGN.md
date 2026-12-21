@@ -278,8 +278,10 @@ readdir that started after the one that found it had ended (a file present
 during a whole readdir is always listed, so that readdir sees every older
 job of the writer). The queue lists twice right away when a readdir found
 new jobs; the periodic fallback lists again after 20 ms while jobs await
-confirmation. A provisional job whose file is gone is skipped at once; one
-that cannot be read is reported like any unreadable next job.
+confirmation (after a failed listing it waits the regular 500 ms). A
+provisional next job whose file is already gone when it is first read is
+skipped at once; one that cannot be read is reported like any unreadable
+next job. A job already parsed for look-ahead is not checked again.
 
 Corrupt job files (undecodable JSON, unknown version or type, id not
 matching the file name, a directory with a job file name) are moved to

@@ -632,9 +632,10 @@ func (q *Queue) nextLocked() (*model.Job, error) {
 		id := live[0]
 		j := q.cache[id]
 		if _, ok := q.provisional[id]; ok {
-			// Not returned before it is confirmed. But a file that is gone
-			// (often one a listing read just before Done removed it) is
-			// skipped now rather than waited for.
+			// Not returned before it is confirmed. But if its file is
+			// already gone when it is first read (often one a listing saw
+			// just before Done removed it), it is skipped now rather than
+			// waited for. A cached job is not checked again.
 			if j == nil {
 				var err error
 				j, err = q.loadLocked(id)
